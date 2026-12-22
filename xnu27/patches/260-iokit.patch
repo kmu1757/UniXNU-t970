@@ -1,0 +1,891 @@
+diff --git a/iokit/IOKit/pwr_mgt/IOPMPowerSource.h b/iokit/IOKit/pwr_mgt/IOPMPowerSource.h
+index c248941a5d61873a7bc7ce16b2b0fe68042d7a09..cb700ae6be6268e8fadce2c21881021b3cfccc9f 100644
+--- a/iokit/IOKit/pwr_mgt/IOPMPowerSource.h
++++ b/iokit/IOKit/pwr_mgt/IOPMPowerSource.h
+@@ -173,6 +173,7 @@ class IOPMPowerSource : public IOService
+ 	OSDeclareDefaultStructors(IOPMPowerSource);
+ 
+ 	friend class IOPMPowerSourceList;
++	friend void pong_battery_publish(IOPMPowerSource *, unsigned int, unsigned int, bool, bool, unsigned int, int, unsigned int, bool, bool, bool);
+ 
+ protected:
+ 
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 278be1390171966f7aa42bec1182c1ffb8697fd7..7e064b38df18607c890f81e6902bbf04ef31edcb 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -63,6 +63,17 @@ static OSSharedPtr<OSArray> gIOCPUs;
+ static OSSharedPtr<const OSSymbol> gIOCPUStateKey;
+ static OSSharedPtr<OSString> gIOCPUStateNames[kIOCPUStateCount];
+ 
++#if defined(PONG)
++// The exported kext SDK omits this internal IOService method. Keep the
++// completion notification in XNU, after the native driver tried every CPU.
++extern "C" void
++pong_cpu_startup_finished(IOCPUInterruptController *controller)
++{
++	controller->cpusRunning();
++}
++
++#endif
++
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ #if !USE_APPLEARMSMP
+@@ -736,6 +747,9 @@ IOCPUInterruptController::registerInterrupt(IOService *nub,
+ 
+ 	IOUnlock(vector->interruptLock);
+ 
++#if !defined(PONG)
++	// Pong installs all vectors before PSCI CPU_ON. Waiting here for every
++	// CPU's local interrupt installation would prevent the first CPU_ON.
+ 	IOTakeLock(vectors[0].interruptLock);
+ 	if (enabledCPUs != numCPUs) {
+ 		assert_wait(this, THREAD_UNINT);
+@@ -744,6 +758,7 @@ IOCPUInterruptController::registerInterrupt(IOService *nub,
+ 	} else {
+ 		IOUnlock(vectors[0].interruptLock);
+ 	}
++#endif
+ 
+ 	return kIOReturnSuccess;
+ }
+diff --git a/iokit/Kernel/IOPMPowerSource.cpp b/iokit/Kernel/IOPMPowerSource.cpp
+index fdb5775f1c203af1bb02757ee836a1aae23af281..9205a354cf4933cc9dae64afb9614622405066be 100644
+--- a/iokit/Kernel/IOPMPowerSource.cpp
++++ b/iokit/Kernel/IOPMPowerSource.cpp
+@@ -31,6 +31,10 @@
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/IOLib.h>
+ #include <os/log.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <libkern/c++/OSNumber.h>
++#include <stdint.h>
+ 
+ #define super IOService
+ 
+@@ -582,3 +586,558 @@ IOPMPowerSource::legacyIOBatteryInfo(void)
+ {
+ 	return OSDynamicCast(OSDictionary, properties->getObject(batteryInfoKey));
+ }
++
++/*
++ * SM-T970 MAX77705 telemetry. Every transaction below is an I2C read except
++ * the charger watchdog kick (kickChargerWatchdog) and, with a cable in, the
++ * input / charge current limits (applyChargeLimits, 11-15) with the one USBC
++ * firmware command they need (autoIbusOff).
++ *
++ * DT evidence: work/gts7xlwifi.dtb, /soc/i2c@980000 (QUP SE0, Linux bus 2),
++ * with North TLMM GPIO 28 SDA / 29 SCL. Fuel gauge 0x36 and charger 0x69
++ * share this bus with the MAX77705 companion PMIC at 0x66. GPIO 19-23 and
++ * 40-42 are not used. The bus is enabled only by pong_battery=1.
++ */
++void pong_battery_publish(IOPMPowerSource *, unsigned int, unsigned int, bool, bool, unsigned int, int, unsigned int, bool, bool, bool);
++/* The battery temperature in tenths of a degree for the USB `temp` command; -32768 until the gauge was read. */
++extern "C" { extern int pong_battery_last_decic; int pong_battery_last_decic = -32768; }
++/* state of charge in permille for bsd/dev/pong_boot_write.c (no boot write below 30 %); -1 until the gauge was read */
++extern "C" { extern int pong_battery_last_permille; int pong_battery_last_permille = -1; }
++/* the gauge's last current in mA (negative = discharging), for USB `temp`: standby drain is read off this */
++extern "C" { extern int pong_battery_last_ma; int pong_battery_last_ma = -32768; }
++/* z134, USB `temp`: the gauge's coulomb counter QH (0x4d) in the units of the published capacities (mAh, same scale as
++ * AppleRawMaxCapacity), and the mach time of that sample. Drain over an unplugged hour = the QH difference. */
++extern "C" { extern int pong_battery_last_qh; int pong_battery_last_qh = -32768; }
++extern "C" { extern uint64_t pong_battery_last_at; uint64_t pong_battery_last_at; }
++/* z134, USB `chgoff N`: run from the battery for N minutes with the cable in (MAX77705 CHG_CNFG_00 mode 0, buck and
++ * charger off, as Samsung's "slate" mode), so `temp`'s mA is the tablet's own draw. 0 ends it. -1 = no new request.
++ * State: 0 off, 1 on, negative = the last write that failed. Ends by itself at the time or at 20 %. */
++extern "C" { extern volatile int pong_chg_hold_min; volatile int pong_chg_hold_min = -1; }
++extern "C" { extern int pong_chg_hold_state; int pong_chg_hold_state; }
++extern "C" { extern uint8_t pong_charger_cnfg[14]; uint8_t pong_charger_cnfg[14]; }   /* USB `temp`; [13] = valid */
++/* USB `usbrole` (z106): MAX77705 USBC registers, see readCcic() */
++extern "C" { extern uint8_t pong_ccic_regs[13]; uint8_t pong_ccic_regs[13]; }
++extern "C" { extern volatile uint32_t pong_ccic_want; volatile uint32_t pong_ccic_want; }
++extern "C" { extern uint64_t pong_ccic_stamp; uint64_t pong_ccic_stamp; }   /* mach time of the last full read; 0 = none */
++/* z109: a USB host session (bsd/dev/pong_usbhost.c) owns the I2C bus while pong_batt_pause is set; paused = at rest */
++extern "C" { extern volatile uint32_t pong_batt_pause, pong_batt_paused; volatile uint32_t pong_batt_pause, pong_batt_paused; }
++namespace {
++constexpr vm_offset_t kT970TlmmNorth = 0x0f900000;
++constexpr vm_size_t kT970TlmmBytes = 0x100000;
++constexpr unsigned kT970Sda = 28, kT970Scl = 29;
++constexpr uint8_t kT970Gauge = 0x36, kT970Charger = 0x69;
++constexpr unsigned kT970RsenseMilliOhm = 5;
++constexpr uint32_t kT970OutEnable = 1u << 9;
++constexpr uint32_t kT970FuncMask = 0xfu << 2;
++volatile uint32_t *gT970Tlmm;
++uint32_t gT970SdaCfg, gT970SclCfg;
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern "C" void pong_ramoops_diagnostic_write(const char *, int);
++static void batteryPmsg(const char *fmt, ...) {
++	char buf[128]; va_list ap; va_start(ap, fmt);
++	int n = vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
++	if (n > 0) pong_ramoops_diagnostic_write(buf, n < int(sizeof(buf)) ? n : int(sizeof(buf)) - 1);
++}
++
++static inline uint32_t gpioCfg(unsigned pin) { return 0x1000u * pin; }
++static inline uint32_t gpioIo(unsigned pin) { return 0x1000u * pin + 4; }
++static inline void gpioWrite(uint32_t off, uint32_t v) {
++	gT970Tlmm[off / 4] = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++static inline uint32_t gpioRead(uint32_t off) { return gT970Tlmm[off / 4]; }
++/*
++ * I2C bit delays. One poll makes a few thousand of them. With pong_batt_spin=1 (the default) they are busy-waits on
++ * the timebase; with 0 they are IODelay() as before 11-11 (kept to compare: the kernel panicked in the thread
++ * wake-up path, "Interrupts held disabled", once this worker ran every 10 s instead of every 60 s).
++ */
++unsigned gT970Spin = 1;
++extern "C" uint64_t mach_absolute_time(void);
++extern "C" void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
++static void delayUs(unsigned us) {
++	if (!gT970Spin) { IODelay(us); return; }
++	uint64_t interval = 0;
++	nanoseconds_to_absolutetime(uint64_t(us) * 1000, &interval);
++	const uint64_t end = mach_absolute_time() + interval;
++	while (mach_absolute_time() < end) {
++	}
++}
++static inline void delayHalf(void) { delayUs(5); }
++static void line(unsigned pin, bool release) {
++	const uint32_t cfg = pin == kT970Sda ? gT970SdaCfg : gT970SclCfg;
++	if (release) {
++		gpioWrite(gpioCfg(pin), cfg & ~kT970OutEnable);
++	} else {
++		gpioWrite(gpioIo(pin), 0);
++		gpioWrite(gpioCfg(pin), cfg | kT970OutEnable);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++static bool sclRelease(void) {
++	line(kT970Scl, true);
++	for (unsigned us = 0; us < 1000; ++us) {
++		if (gpioRead(gpioIo(kT970Scl)) & 1) return true;
++		delayUs(1);
++	}
++	return false;
++}
++static bool busStart(void) {
++	line(kT970Sda, true);
++	if (!sclRelease()) return false;
++	delayHalf();
++	if (!(gpioRead(gpioIo(kT970Sda)) & 1)) return false;
++	line(kT970Sda, false);
++	delayHalf();
++	line(kT970Scl, false);
++	delayHalf();
++	return true;
++}
++static void busStop(void) {
++	line(kT970Sda, false);
++	(void)sclRelease();
++	delayHalf();
++	line(kT970Sda, true);
++	delayHalf();
++}
++static bool putByte(uint8_t value) {
++	for (int bit = 7; bit >= 0; --bit) {
++		line(kT970Sda, (value & (1u << bit)) != 0);
++		delayHalf();
++		if (!sclRelease()) return false;
++		delayHalf();
++		line(kT970Scl, false);
++	}
++	line(kT970Sda, true);
++	delayHalf();
++	if (!sclRelease()) return false;
++	const bool ack = (gpioRead(gpioIo(kT970Sda)) & 1) == 0;
++	delayHalf();
++	line(kT970Scl, false);
++	return ack;
++}
++static bool getByte(uint8_t *value, bool ack) {
++	uint8_t byte = 0;
++	line(kT970Sda, true);
++	for (int bit = 7; bit >= 0; --bit) {
++		delayHalf();
++		if (!sclRelease()) return false;
++		if (gpioRead(gpioIo(kT970Sda)) & 1) byte |= uint8_t(1u << bit);
++		delayHalf();
++		line(kT970Scl, false);
++	}
++	line(kT970Sda, !ack);
++	delayHalf();
++	if (!sclRelease()) return false;
++	delayHalf();
++	line(kT970Scl, false);
++	line(kT970Sda, true);
++	*value = byte;
++	return true;
++}
++
++/* Returns 0 on success, negative stage on failure; never issues a write. */
++static int readReg(uint8_t address, uint8_t reg, uint8_t *out, unsigned count) {
++	if (!gT970Tlmm) return -1;
++	if (!count || count > 2 || !busStart()) { busStop(); return -2; }
++	if (!putByte(uint8_t(address << 1))) { busStop(); return -3; }
++	if (!putByte(reg)) { busStop(); return -4; }
++	if (!busStart()) { busStop(); return -5; }
++	if (!putByte(uint8_t((address << 1) | 1))) { busStop(); return -6; }
++	for (unsigned i = 0; i < count; ++i) {
++		if (!getByte(&out[i], i + 1 < count)) { busStop(); return -7; }
++	}
++	busStop();
++	return 0;
++}
++/*
++ * USB `usbrole` (z106): the MAX77705 USBC status registers at 0x25, read only and only while asked (pong_ccic_want).
++ * 0x02-0x05 are clear-on-read interrupt flags and are skipped. Read here, not from the USB thread, because both
++ * bit-bang the same two pins with no lock between them. Order: 00 HW_REV, 01 FW_REV, 06 USBC_STATUS1, 07 USBC_STATUS2,
++ * 08 BC_STATUS, 0a CC_STATUS0, 0b CC_STATUS1, 0c PD_STATUS0, 0d PD_STATUS1, 0e-11 the four interrupt masks.
++ */
++static const uint8_t kCcicRegs[13] = { 0x00, 0x01, 0x06, 0x07, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11 };
++static void readCcic(void) {
++	uint8_t v[13] = {};
++	for (unsigned i = 0; i < 13; ++i) {
++		if (readReg(0x25, kCcicRegs[i], &v[i], 1)) return;
++	}
++	for (unsigned i = 0; i < 13; ++i) pong_ccic_regs[i] = v[i];
++	pong_ccic_stamp = mach_absolute_time();
++}
++/*
++ * The one write. Samsung's charger driver arms the MAX77705 charger watchdog (CHG_CNFG_00 0xb7 bit 4 WDTEN)
++ * and kicks it (max77705_chg_set_wdtmr_kick: CHG_CNFG_06 0xbd bits 1:0 = 01). Under iPadOS nobody did, and the
++ * charger turned itself off with the cable in (CHG_DETAILS_01 state 0xb while CHGIN_OK is set). Same register,
++ * same value and same 10 s period as UniXNU-gts7xlwifi package/T970Battery.cpp:12-15, 170-172 (same tablet).
++ * Bits 7:2 of CHG_CNFG_06 (the CHGPROT unlock field among them) are written back as read.
++ */
++static int writeReg(uint8_t address, uint8_t reg, uint8_t value) {
++	if (!gT970Tlmm) return -1;
++	if (!busStart()) { busStop(); return -2; }
++	if (!putByte(uint8_t(address << 1))) { busStop(); return -3; }
++	if (!putByte(reg)) { busStop(); return -4; }
++	if (!putByte(value)) { busStop(); return -5; }
++	busStop();
++	return 0;
++}
++static int kickChargerWatchdog(uint8_t *before) {
++	uint8_t cnfg06 = 0;
++	int rc = readReg(kT970Charger, 0xbd, &cnfg06, 1);
++	if (rc) return rc;
++	*before = cnfg06;
++	rc = writeReg(kT970Charger, 0xbd, uint8_t((cnfg06 & ~3u) | 1u));
++	return rc ? rc - 10 : 0;
++}
++/*
++ * Input and charge current (11-15). The boot loader leaves CHGIN_ILIM (CHG_CNFG_09 0xc0 bits 6:0, (n + 1) * 25 mA) at 0x13 =
++ * 500 mA and CHG_CC (CHG_CNFG_02 0xb9 bits 5:0, n * 50 mA) at 500 mA (USB `temp`: chg ... 4a ... 13), below what the screen
++ * and the SoC draw, so the battery ran down with a 45 W charger in. As UniXNU-gts7xlwifi package/T970Battery.cpp:17-28,
++ * 245-290 (same tablet, after Samsung's max77705_charger.c): the limits come from the cable, USBC (0x25) CC_STATUS0 0x0a
++ * bits 5:4 (Rp 1 default / 2 1.5 A / 3 3.0 A) and BC_STATUS 0x08 bits 1:0 (BC1.2 1 SDP / 2 CDP / 3 DCP, with bit 7 VBUS),
++ * the larger winning, with this tablet's battery node values (rp 475/1400/3000 mA, DCP input 1800 / charge 2100, USB 475,
++ * charge at most 3150), derated by the gauge temperature (>= 45 C 1000 mA, >= 50 C or < 0 C 100 mA). The protected charger
++ * registers are unlocked first (CHG_CNFG_06 bits 3:2 CHGPROT = 11), CHG_EN (CHG_CNFG_09 bit 7) stays set, and CHG_CNFG_12
++ * VCHGIN_REG goes to 4.5 V (bits 4:3 = 00) as the precedent's combo11a. 5 V only: no PD / AFC request.
++ * pong_charger_limits=0 leaves all of this out.
++ */
++extern "C" { extern int pong_charger_limit_ma[3]; int pong_charger_limit_ma[3]; }   /* input mA, charge mA, applies */
++static int autoIbusOff(void) {
++	/* SAMSUNG_FW_AUTOIBUS (0x57) data 0x01 (firmware on, auto-IBUS off) so CHGIN_ILIM is ours to set; skipped when
++	 * CHG_DETAILS_00 bit 7 already says the charger sets it (T970Battery.cpp:137-143). 1 sent and echoed, 2 not needed. */
++	uint8_t d00 = 0, echo = 0;
++	if (!readReg(kT970Charger, 0xb3, &d00, 1) && (d00 & 0x80)) return 2;
++	if (!readReg(0x25, 0x51, &echo, 1) && echo == 0x57) return 3;   /* the chip keeps its last reply: already sent */
++	if (writeReg(0x25, 0x21, 0x57) || writeReg(0x25, 0x22, 0x01) || writeReg(0x25, 0x41, 0x00)) return -1;
++	for (unsigned t = 0; t < 10; ++t) {
++		IOSleep(10);
++		if (!readReg(0x25, 0x51, &echo, 1) && echo == 0x57) return 1;
++	}
++	return -2;
++}
++/* pong_charge_stop=N (50..99, default 0 = off): at N % the charge current drops to 50 mA -- the cable still powers the
++ * tablet, the battery is held near N -- and goes back to the cable's limit below N - 5 %. Like a stock iPad's "Limit to
++ * 80%". Device-untested. */
++static unsigned gChargeStop;
++static bool gChargeHeld;
++static int applyChargeLimits(int decic, uint8_t *cc0Out, uint8_t *bcOut) {
++	uint8_t cc0 = 0, bc = 0, c06 = 0, c09 = 0, c02 = 0, c12 = 0;
++	int in = 500, chg = 500, rpIn = 0, rpChg = 0, bcIn = 0, bcChg = 0;
++	(void)readReg(0x25, 0x0a, &cc0, 1);
++	(void)readReg(0x25, 0x08, &bc, 1);
++	*cc0Out = cc0;
++	*bcOut = bc;
++	switch ((cc0 >> 4) & 3) {
++	case 1: rpIn = 475; rpChg = 475; break;
++	case 2: rpIn = 1400; rpChg = 2100; break;
++	case 3: rpIn = 3000; rpChg = 3150; break;
++	}
++	if (bc & 0x80) {
++		switch (bc & 3) {
++		case 1: bcIn = 475; bcChg = 475; break;
++		case 2: bcIn = 1500; bcChg = 1500; break;
++		case 3: bcIn = 1800; bcChg = 2100; break;
++		}
++	}
++	if (rpIn || bcIn) {
++		in = rpIn > bcIn ? rpIn : bcIn;
++		chg = rpChg > bcChg ? rpChg : bcChg;
++	}
++	if (gChargeStop && pong_battery_last_permille >= 0) {
++		if (pong_battery_last_permille >= int(gChargeStop * 10)) gChargeHeld = true;
++		else if (pong_battery_last_permille < int((gChargeStop - 5) * 10)) gChargeHeld = false;
++		if (gChargeHeld) chg = 50;
++	}
++	if (decic >= 500 || decic < 0) chg = 100;
++	else if (decic >= 450 && chg > 1000) chg = 1000;
++	if (in > 3200) in = 3200;
++	if (chg > 3150) chg = 3150;
++	pong_charger_limit_ma[0] = in;
++	pong_charger_limit_ma[1] = chg;
++	if (readReg(kT970Charger, 0xbd, &c06, 1)) return -1;
++	if ((c06 & 0x0c) != 0x0c && writeReg(kT970Charger, 0xbd, uint8_t(c06 | 0x0c))) return -2;
++	const uint8_t ilim = uint8_t(in / 25 - 1), cc = uint8_t(chg / 50);
++	if (readReg(kT970Charger, 0xc0, &c09, 1) || readReg(kT970Charger, 0xb9, &c02, 1)) return -3;
++	int rc = 0;
++	if (uint8_t(c09 & 0x7f) != ilim || !(c09 & 0x80)) rc |= writeReg(kT970Charger, 0xc0, uint8_t(0x80 | ilim)) ? 4 : 0;
++	if (uint8_t(c02 & 0x3f) != cc) rc |= writeReg(kT970Charger, 0xb9, uint8_t((c02 & 0xc0) | cc)) ? 8 : 0;
++	if (!readReg(kT970Charger, 0xc3, &c12, 1) && (c12 & 0x18)) rc |= writeReg(kT970Charger, 0xc3, uint8_t(c12 & ~0x18u)) ? 16 : 0;
++	if (!rc) pong_charger_limit_ma[2]++;
++	return -rc;
++}
++/* USB `chgoff` (see pong_chg_hold_min). Only the mode bits 3:0 of CHG_CNFG_00 (0xb7, normally 0x15) change. */
++static uint64_t gHoldUntil;
++static int gHoldSaved = -1;     /* the mode before the hold; -1 = not holding */
++static void chargeHold(void) {
++	const int req = pong_chg_hold_min;
++	if (req >= 0) {
++		uint64_t span = 0;
++		pong_chg_hold_min = -1;
++		nanoseconds_to_absolutetime(uint64_t(req > 240 ? 240 : req) * 60000000000ULL, &span);
++		gHoldUntil = req ? mach_absolute_time() + span : 0;
++	}
++	const bool want = gHoldUntil && mach_absolute_time() < gHoldUntil && pong_battery_last_permille > 200;
++	if (want == (gHoldSaved >= 0)) return;
++	uint8_t c00 = 0, c06 = 0;
++	int st = 0;
++	if (readReg(kT970Charger, 0xb7, &c00, 1) || readReg(kT970Charger, 0xbd, &c06, 1)) st = -1;
++	else if ((c06 & 0x0c) != 0x0c && writeReg(kT970Charger, 0xbd, uint8_t(c06 | 0x0c))) st = -2;
++	else if (want && writeReg(kT970Charger, 0xb7, uint8_t(c00 & 0xf0))) st = -3;
++	else if (!want && writeReg(kT970Charger, 0xb7, uint8_t((c00 & 0xf0) | (gHoldSaved & 0x0f)))) st = -4;
++	else if (want) { gHoldSaved = c00; st = 1; }
++	else { gHoldSaved = -1; gHoldUntil = 0; }
++	pong_chg_hold_state = st;
++	batteryPmsg("PONG_BATT hold %d cnfg00=%02x\n", st, c00);
++}
++static int readWord(uint8_t address, uint8_t reg, uint16_t *value) {
++	uint8_t b[2] = {};
++	const int rc = readReg(address, reg, b, 2);
++	if (!rc) *value = uint16_t(b[0] | uint16_t(b[1]) << 8);
++	return rc;
++}
++struct BatterySample {
++	unsigned permille, voltageMv, fullMah, designMah, cycles;
++	int currentMa, qhMah;
++	int chargerRc;
++	int decic;
++	bool tempValid;
++	uint8_t details, intOk;
++	bool chargerValid, external, charging, full;
++};
++static int sample(BatterySample *s) {
++	uint16_t soc = 0, vcell = 0, current = 0, full = 0, design = 0, cycles = 0;
++	int rc;
++	if ((rc = readWord(kT970Gauge, 0x06, &soc))) return -10 + rc;
++	if ((rc = readWord(kT970Gauge, 0x09, &vcell))) return -20 + rc;
++	if ((rc = readWord(kT970Gauge, 0x0a, &current))) return -30 + rc;
++	if ((rc = readWord(kT970Gauge, 0x35, &full))) return -40 + rc;
++	if ((rc = readWord(kT970Gauge, 0x18, &design))) return -50 + rc;
++	if ((rc = readWord(kT970Gauge, 0x17, &cycles))) return -60 + rc;
++	s->permille = ((unsigned(soc >> 8) * 100 + unsigned(soc & 0xff) * 100 / 256) / 10);
++	if (s->permille > 1000 || !full) return -70;
++	s->voltageMv = unsigned(vcell & 0x0fff) * 78125u / 1000000u +
++		((((unsigned(vcell & 0xf000) >> 4) * 78125u / 1000000u) << 4));
++	s->currentMa = int(int16_t(current)) * 15625 * int(kT970RsenseMilliOhm) / 100000;
++	s->fullMah = unsigned(full) * kT970RsenseMilliOhm / 2;
++	s->designMah = unsigned(design) * kT970RsenseMilliOhm / 2;
++	s->cycles = unsigned(cycles) / 100;
++	uint16_t qh = 0;
++	s->qhMah = readWord(kT970Gauge, 0x4d, &qh) ? -32768 : int(int16_t(qh)) * int(kT970RsenseMilliOhm) / 2;
++	uint16_t temp = 0;
++	s->tempValid = !readWord(kT970Gauge, 0x08, &temp);        /* Temp: signed 1/256 C */
++	s->decic = int(int16_t(temp)) * 10 / 256;
++	uint8_t intOk = 0, details = 0;
++	const int irc = readReg(kT970Charger, 0xb2, &intOk, 1);
++	const int drc = irc ? irc : readReg(kT970Charger, 0xb4, &details, 1);
++	s->chargerRc = drc;
++	s->chargerValid = !drc;
++	s->details = details;
++	s->intOk = intOk;
++	if (s->chargerValid) {
++		/* CHG_CNFG_00..12 (0xb7..0xc3), read only: what the boot loader left as the input and charge current limits */
++		uint8_t cnfg[13] = {};
++		bool all = true;
++		for (unsigned i = 0; i < 13 && all; ++i) all = !readReg(kT970Charger, uint8_t(0xb7 + i), &cnfg[i], 1);
++		if (all) {
++			for (unsigned i = 0; i < 13; ++i) pong_charger_cnfg[i] = cnfg[i];
++			pong_charger_cnfg[13] = 1;
++		}
++	}
++	if (s->chargerValid) {
++		const unsigned state = details & 0x0f;
++		s->external = (intOk & 0x40) != 0;
++		s->charging = s->external && state <= 3;
++		s->full = s->external && state == 4;
++	}
++	return 0;
++}
++static void setNumber(IOPMPowerSource *ps, const char *key, uint64_t value) {
++	OSNumber *n = OSNumber::withNumber(value, 32);
++	if (n) { ps->setProperty(key, n); n->release(); }
++}
++static void setBoolean(IOPMPowerSource *ps, const char *key, bool value) {
++	ps->setProperty(key, value ? kOSBooleanTrue : kOSBooleanFalse);
++}
++static void publish(IOPMPowerSource *ps, const BatterySample &s) {
++	const unsigned capacityMah = unsigned(uint64_t(s.fullMah) * s.permille / 1000);
++	pong_battery_publish(ps, capacityMah, s.fullMah, s.permille <= 150,
++	    s.permille <= 50, s.voltageMv, s.currentMa, s.cycles,
++	    s.chargerValid, s.external, s.charging);
++	setBoolean(ps, "HasBattery", true);
++	setBoolean(ps, "GasGaugeCapability", true);
++	setNumber(ps, "BatteryCurrentCapacity", s.permille / 10);
++	setNumber(ps, "DesignCapacity", s.designMah);
++	setNumber(ps, "AppleRawMaxCapacity", s.fullMah);
++	setNumber(ps, "InstantAmperage", uint32_t(s.currentMa));
++	if (s.tempValid) setNumber(ps, "Temperature", uint32_t(s.decic * 10));   /* hundredths of a degree */
++	if (s.chargerValid) {
++		setBoolean(ps, "FullyCharged", s.full);
++		setBoolean(ps, "BatteryIsCharging", s.charging);
++		setBoolean(ps, "BatteryIsFullyCharged", s.full);
++		setBoolean(ps, "ExternalPowerSourceConnected", s.external);
++		setBoolean(ps, "ExternalChargeCapability", s.external);
++	}
++	ps->updateStatus();
++}
++static void batteryWorker(void *arg, wait_result_t) {
++	IOService *provider = static_cast<IOService *>(arg);
++	thread_set_thread_name(current_thread(), "pong-battery");
++	gT970Tlmm = reinterpret_cast<volatile uint32_t *>(ml_io_map(kT970TlmmNorth, kT970TlmmBytes));
++	if (!gT970Tlmm) {
++		batteryPmsg("PONG_BATT fail tlmm-map\n");
++		provider->release(); return;
++	}
++	gT970SdaCfg = gpioRead(gpioCfg(kT970Sda)) & ~(kT970FuncMask | kT970OutEnable);
++	gT970SclCfg = gpioRead(gpioCfg(kT970Scl)) & ~(kT970FuncMask | kT970OutEnable);
++	gpioWrite(gpioCfg(kT970Sda), gT970SdaCfg);
++	gpioWrite(gpioCfg(kT970Scl), gT970SclCfg);
++	IODelay(100);
++	IOPMPowerSource *ps = nullptr;
++	unsigned failures = 0;
++	/* pong_charger_kick=0 leaves the charger watchdog alone (charging then stops, as before this change). */
++	unsigned kick = 1, kicks = 0, kickFails = 0, lastState = 0xff;
++	PE_parse_boot_argn("pong_charger_kick", &kick, sizeof(kick));
++	/* pong_batt_sample_ticks=N: the gauge is read and published every N ticks of 10 s (default 6 = every 60 s, as
++	 * before 11-11); the watchdog kick stays on every tick. pong_batt_spin: see delayUs(). */
++	unsigned sampleTicks = 6, tick = 0;
++	PE_parse_boot_argn("pong_batt_sample_ticks", &sampleTicks, sizeof(sampleTicks));
++	if (sampleTicks < 1 || sampleTicks > 360) sampleTicks = 6;
++	PE_parse_boot_argn("pong_batt_spin", &gT970Spin, sizeof(gT970Spin));
++	unsigned limits = 1, lastIn = 0, lastChg = 0;
++	int ibus = 0;
++	uint8_t lastCc0 = 0xff, lastBc = 0xff;
++	PE_parse_boot_argn("pong_charger_limits", &limits, sizeof(limits));
++	PE_parse_boot_argn("pong_charge_stop", &gChargeStop, sizeof(gChargeStop));
++	if (gChargeStop < 50 || gChargeStop > 99) gChargeStop = 0;
++	batteryPmsg("PONG_BATT cfg kick=%u sample_ticks=%u spin=%u\n", kick, sampleTicks, gT970Spin);
++	/* z134: a `chgoff` left over from before a panic or reset (mode 0 = buck and charger off): charge again */
++	uint8_t c00 = 0;
++	if (!readReg(kT970Charger, 0xb7, &c00, 1) && !(c00 & 0x0f)) {
++		uint8_t c06 = 0;
++		const bool ok = !readReg(kT970Charger, 0xbd, &c06, 1) && ((c06 & 0x0c) == 0x0c ||
++		    !writeReg(kT970Charger, 0xbd, uint8_t(c06 | 0x0c))) && !writeReg(kT970Charger, 0xb7, uint8_t(c00 | 0x05));
++		batteryPmsg("PONG_BATT hold left on at boot cnfg00=%02x restored=%u\n", c00, ok);
++	}
++	for (;;) {
++		if (pong_batt_pause) {
++			pong_batt_paused = 1;
++			IOSleep(200);
++			continue;
++		}
++		pong_batt_paused = 0;
++		if (kick == 1) {
++			uint8_t cnfg06 = 0;
++			const int krc = kickChargerWatchdog(&cnfg06);
++			if (krc) {
++				if (kickFails++ < 5) batteryPmsg("PONG_BATT fail wdt-kick rc=%d\n", krc);
++			} else if (kicks++ == 0) {
++				batteryPmsg("PONG_BATT wdt first kick cnfg06=%02x\n", cnfg06);
++			}
++		}
++		if (limits == 1) {   /* every tick (10 s) with a cable in, so a watchdog or firmware reset cannot keep 500 mA */
++			uint8_t ok = 0;
++			if (!readReg(kT970Charger, 0xb2, &ok, 1) && (ok & 0x40)) {
++				if (ibus == 0 && tick >= 6) {   /* a minute after boot, once, as the precedent (after the MUIC settles) */
++					ibus = autoIbusOff();
++					batteryPmsg("PONG_BATT autoibus %d\n", ibus);
++				}
++				uint8_t cc0 = 0, bc = 0;
++				const int lrc = applyChargeLimits(pong_battery_last_decic == -32768 ? 250 : pong_battery_last_decic, &cc0, &bc);
++				if (lrc || cc0 != lastCc0 || bc != lastBc || unsigned(pong_charger_limit_ma[0]) != lastIn ||
++				    unsigned(pong_charger_limit_ma[1]) != lastChg) {
++					batteryPmsg("PONG_BATT limits in=%d chg=%d cc0=%02x bc=%02x rc=%d n=%d\n", pong_charger_limit_ma[0],
++					    pong_charger_limit_ma[1], cc0, bc, lrc, pong_charger_limit_ma[2]);
++				}
++				lastCc0 = cc0; lastBc = bc;
++				lastIn = unsigned(pong_charger_limit_ma[0]); lastChg = unsigned(pong_charger_limit_ma[1]);
++			} else {
++				lastCc0 = lastBc = 0xff;
++			}
++		}
++		if (pong_ccic_want) {
++			readCcic();
++		}
++		chargeHold();
++		if (tick++ % sampleTicks && gHoldSaved < 0) {   /* (every tick while `chgoff` holds: `temp` mA then is the draw) */
++			IOSleep(10000);
++			continue;
++		}
++		BatterySample s = {};
++		const int rc = sample(&s);
++		if (rc) {
++			++failures;
++			batteryPmsg("PONG_BATT fail gauge rc=%d n=%u\n", rc, failures);
++		} else {
++			if (!s.chargerValid) batteryPmsg("PONG_BATT fail charger rc=%d\n", s.chargerRc);
++			if (!ps) {
++				ps = IOPMPowerSource::powerSource();
++				const bool attached = ps && ps->attach(provider);
++				if (!attached || !ps->start(provider)) {
++					batteryPmsg("PONG_BATT fail service-start\n");
++					if (ps) { if (attached) ps->detach(provider); ps->release(); ps = nullptr; }
++				} else {
++					ps->setName("T970Battery");
++					ps->setProperty("Built-In", kOSBooleanTrue);
++					ps->setProperty("DeviceName", "MAX77705 Battery");
++				}
++			}
++			if (s.tempValid) pong_battery_last_decic = s.decic;
++			pong_battery_last_permille = int(s.permille);
++			pong_battery_last_ma = s.currentMa;
++			pong_battery_last_qh = s.qhMah;
++			pong_battery_last_at = mach_absolute_time();
++			if (s.chargerValid && unsigned((s.details & 0x0f) | (s.intOk & 0x40)) != lastState) {
++				lastState = unsigned((s.details & 0x0f) | (s.intOk & 0x40));
++				batteryPmsg("PONG_BATT chg dtls=%02x ok=%02x ext=%u chg=%u ma=%d kicks=%u\n", s.details, s.intOk,
++				    s.external, s.charging, s.currentMa, kicks);
++			}
++			if (ps) {
++				publish(ps, s);
++				if (!ps->getProperty("PongBatteryPublished")) {
++					ps->setProperty("PongBatteryPublished", kOSBooleanTrue);
++					ps->registerService();
++					batteryPmsg("PONG_BATT ok soc=%u.%u%% mv=%u cap=%u ext=%u chg=%u\n",
++						s.permille / 10, s.permille % 10, s.voltageMv, s.fullMah,
++						s.chargerValid ? s.external : 0, s.chargerValid ? s.charging : 0);
++				}
++			}
++		}
++		IOSleep(10000);
++	}
++}
++} // namespace
++
++void pong_battery_publish(IOPMPowerSource *ps, unsigned int capacityMah,
++    unsigned int fullMah, bool warn, bool critical, unsigned int voltageMv,
++    int currentMa, unsigned int cycles, bool chargerValid, bool external,
++    bool charging) {
++	ps->setBatteryInstalled(true);
++	ps->setCurrentCapacity(capacityMah);
++	ps->setMaxCapacity(fullMah);
++	ps->setAtWarnLevel(warn);
++	ps->setAtCriticalLevel(critical);
++	ps->setVoltage(voltageMv);
++	ps->setAmperage(currentMa);
++	ps->setCycleCount(cycles);
++	ps->setTimeRemaining(-1);
++	if (chargerValid) {
++		ps->setExternalConnected(external);
++		ps->setExternalChargeCapable(external);
++		ps->setIsCharging(charging);
++	}
++}
++
++extern "C" void pong_battery_start(IOService *provider) {
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("pong_battery", &enabled, sizeof(enabled)) || enabled != 1) return;
++	static uint32_t started;
++	if (!__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) {
++		thread_t thread = nullptr;
++		provider->retain();
++		if (kernel_thread_start(batteryWorker, provider, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			provider->release();
++			batteryPmsg("PONG_BATT fail thread-start\n");
++		}
++	}
++}
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b421996b0a49a438f82d59b3834ccce068763c6..8129f1581e6d4822f9a71ee97dc1ee18a270726e 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1688,6 +1688,7 @@ static OSSharedPtr<const OSSymbol> gIOPMSettingLowLatencyAudioModeKey;
+ 
+ #define kRootDomainSettingsCount           21
+ #define kRootDomainNoPublishSettingsCount  4
++extern "C" void pong_battery_start(IOService *);
+ 
+ bool
+ IOPMrootDomain::start( IOService * nub )
+@@ -1989,6 +1990,7 @@ IOPMrootDomain::start( IOService * nub )
+ 
+ 	registerService();                  // let clients find us
+ 
++	pong_battery_start(this);
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 5e2809065fedd0730008f47ee68e227a399e9547..8212afb61fc1b0587f4d7ec22740333dcfd603fe 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1617,6 +1617,11 @@ IOService::setPlatform( IOPlatformExpert * platform)
+ 	gIOSystemStateNotificationService = IOSystemStateNotification::initialize();
+ 	gIOSystemStateNotificationService->attachToParent(platform, gIOServicePlane);
+ 	gIOSystemStateNotificationService->registerService();
++#if defined(PONG)
++	// Publish any values queued before platform attachment.
++	gIOResources->registerService();
++#endif
++
+ 
+ 	static const char * keys[kCpuNumDelayTypes] = {
+ 		kIOPlatformMaxBusDelay,
+@@ -5175,6 +5180,12 @@ IOService::publishResource( const OSSymbol * key, OSObject * value )
+ 	}
+ 
+ 	gIOResources->setProperty( key, value);
++#if defined(PONG)
++	// IOMapper may publish before IOPlatformExpert::setPlatform attaches
++	// IOResources. Keep the value; publish the service once it has a parent.
++	if (!gIOResources->inPlane(gIOServicePlane)) { return; }
++#endif
++
+ 
+ 	if (IORecursiveLockHaveLock( gNotificationLock)) {
+ 		return;
+@@ -5989,6 +6000,72 @@ IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
+ 	return ret;
+ }
+ 
++/*
++ * z119, SM-T970: USB `iobusy` lists what IOKitWaitQuiet waits for: the busy leaves of the service plane (the walk
++ * waitQuietWithOptions makes when it times out). configd's InterfaceNamer waits for IOKit to go quiet before it names
++ * interfaces, and SCNetworkInterfaceCopyAll waits for InterfaceNamer, so while something stays busy wifid stalls in it and
++ * SpringBoard (Control Center, Wi-Fi long press) and Settings stall behind wifid (work/freeze_1116_141521.txt). Read only.
++ */
++extern "C" int pong_iobusy_usb(char *reply, size_t cap);
++extern "C" int
++pong_iobusy_usb(char *reply, size_t cap)
++{
++	IOService *          root = IOService::getServiceRoot();
++	IORegistryIterator * iter = NULL;
++	OSOrderedSet *       set = NULL;
++	OSOrderedSet *       leaves = NULL;
++	IOService *          next;
++	size_t               n = 0;
++	int                  count = 0, l;
++
++	if (!reply || cap < 96) {
++		return 0;
++	}
++	reply[0] = '\0';
++	if (!root) {
++		return snprintf(reply, cap, "iobusy: no service root\n");
++	}
++	l = snprintf(reply, cap, "iobusy: root busy %u |", root->getBusyState());
++	n = l > 0 ? (size_t)l : 0;
++	iter = IORegistryIterator::iterateOver(root, gIOServicePlane, kIORegistryIterateRecursively);
++	if (iter) {
++		set = iter->iterateAll();
++	}
++	leaves = OSOrderedSet::withCapacity(4);
++	if (set && leaves) {
++		set->setObject(root);
++		while ((next = (IOService *) set->getLastObject())) {
++			if (next->getBusyState()) {
++				IOService * parent = next;
++
++				leaves->setObject(next);
++				while ((parent = parent->getProvider())) {
++					set->removeObject(parent);
++					leaves->removeObject(parent);
++				}
++			}
++			set->removeObject(next);
++		}
++		while ((next = (IOService *) leaves->getLastObject())) {
++			if (n + 1 < cap) {
++				l = snprintf(reply + n, cap - n, " '%s' %s state %x busy %u;", next->getName(),
++				    next->getMetaClass()->getClassName(), (uint32_t)next->getState(), next->getBusyState());
++				n += l > 0 ? (size_t)l : 0;
++			}
++			count++;
++			leaves->removeObject(next);
++		}
++	}
++	OSSafeReleaseNULL(leaves);
++	OSSafeReleaseNULL(set);
++	OSSafeReleaseNULL(iter);
++	if (n + 1 >= cap) {
++		n = cap - 24;
++	}
++	l = snprintf(reply + n, cap - n, " %d busy leaves\n", count);
++	return (int)(n + (l > 0 ? (size_t)l : 0));
++}
++
+ IOReturn
+ IOService::waitQuiet( uint64_t timeout )
+ {
+@@ -6210,6 +6287,9 @@ struct IOServiceMatchContext {
+ 	uint32_t       done;
+ };
+ 
++/* SM-T970: a plain IOService that stands in for "IOAcceleratorES" (iokit/Kernel/PongBareAccel.cpp) */
++extern IOService * pong_accel_standin;
++
+ bool
+ IOService::instanceMatch(const OSObject * entry, void * context)
+ {
+@@ -6299,6 +6379,9 @@ IOService::copyExistingServices( OSDictionary * matching,
+ 		if ((str = OSDynamicCast(OSString, obj))) {
+ 			const OSSymbol * sym = OSSymbol::withString(str);
+ 			OSMetaClass::applyToInstancesOfClassName(sym, instanceMatch, &ctx);
++			if (ctx.result == NULL && pong_accel_standin != NULL && sym->isEqualTo("IOAcceleratorES")) {
++				(void) instanceMatch(pong_accel_standin, &ctx);
++			}
+ 			sym->release();
+ 		} else {
+ 			IOService::gMetaClass.applyToInstances(instanceMatch, &ctx);
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 95553a027b490c4a6904c948809b3a5e74da1452..39e553d097b9f0c2d8fd06579c5ba0c9173e84db 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -77,8 +77,14 @@ IOKitInitializeTime( void )
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
+ 
++// These bring-up targets have no RTC provider. Use XNU's calendar fallback
++// instead of waiting for a service that no linked driver can publish.
++#if !defined(PONG)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
++#elif defined(PONG)
++	IOLog("PONG: no DT RTC provider; initialize calendar fallback\n");
++#endif
+ #if defined(__i386__) || defined(__x86_64__)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IONVRAM"), &t );
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 0d9c70a66d0124cd554f251b9cc8e9d4e0b6b141..f7f0a732681fffc6acc0881e22ea8afe4654861c 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -1585,6 +1585,9 @@ IOUserClient::copyClientEntitlement( task_t task,
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return NULL;
+ 	}
++	if (amfi == NULL || amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc == NULL) {
++		return NULL;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	if (proc == NULL) {
+@@ -4386,6 +4389,15 @@ extern "C" void proc_selfname(char * buf, int size);
+ static bool
+ native_sandbox_grant(IOService * service)
+ {
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	/* The opted-in native Metal service is discoverable by every OS client.
++	 * Require the actual board driver's completed CP publication gate. */
++	if (service->getProperty("PongNativeMetalGlobal") == kOSBooleanTrue &&
++	    service->getProperty("PongAdrenoCPReady") == kOSBooleanTrue &&
++	    service->getProperty("PongMetal22H374Enabled") == kOSBooleanTrue) {
++		return true;
++	}
++#endif
+ 	OSString * list = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
+ 	char name[17] = {};
+ 	if (!list) {
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2f374b7562f3dcedccc58b75c5ecab4856cb2e43..0b02c16af9c194b260dc0e822915005245e5b467 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -96,13 +96,8 @@ const char * gIOKernelConfigTables =
+     "   ,{"
+     "     'IOClass'         = NativeUfs;"
+     "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = ufshc;"
+     "     'IOProbeScore'    = 1000:32;"
+     "   }"
+-    "   ,{"
+-    "     'IOClass'         = NativeUfs;"
+-    "     'IOMatchCategory' = NativeUfsRoot;"
+-    "     'IOProviderClass' = IOPlatformExpertDevice;"
+-    "     'IOProbeScore'    = 500:32;"
+-    "   }"
+ #endif
+     ")";
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2b49e3c92326e8544c37977e9b888e6f7b706052..625477c161fcafa763bf6a10d4a4d6007869c1ad 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1635,6 +1635,9 @@ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *val
+ 	if (task == kernel_task || entitlement == NULL || value == NULL) {
+ 		return false;
+ 	}
++	if (amfi == NULL || amfi->OSEntitlements.queryEntitlementStringWithProc == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	if (proc == NULL) {
+@@ -1678,6 +1681,9 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return false;
+ 	}
++	if (amfi == NULL || amfi->OSEntitlements.queryEntitlementBooleanWithProc == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	if (proc == NULL) {
+@@ -1708,6 +1714,9 @@ IOTaskGetIntegerEntitlement(task_t task, const char *entitlement, uint64_t *valu
+ 	if (task == kernel_task || entitlement == NULL || value == NULL) {
+ 		return false;
+ 	}
++	if (amfi == NULL || amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	if (proc == NULL) {
+@@ -1758,6 +1767,9 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return NULL;
+ 	}
++	if (amfi == NULL || amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc == NULL) {
++		return NULL;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	if (proc == NULL) {
+@@ -1797,6 +1809,10 @@ IOTaskHasEntitlementAsBooleanOrObject(task_t task, const char *entitlement)
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return false;
+ 	}
++	if (amfi == NULL || amfi->OSEntitlements.queryEntitlementBooleanWithProc == NULL ||
++	    amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	if (proc == NULL) {

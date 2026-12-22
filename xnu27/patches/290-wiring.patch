@@ -1,0 +1,181 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6148d8355049d5a9175cbc2e1dd42f9705..4cd3616d9ccc1828d7a2d501e4a60ca9f541cb14 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -403,6 +403,49 @@ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+ bsd/kern/kern_descrip.c			standard
+ bsd/kern/kern_guarded.c			standard
++bsd/kern/kern_minimac.c			optional config_macf
++bsd/kern/pong_userland.c			standard
++bsd/dev/pong_input.c			standard
++bsd/dev/pong_buttons.c			standard
++bsd/dev/pong_fts.c			standard
++bsd/dev/pong_spen.c			standard
++bsd/dev/pong_usb_ctl.c			standard
++bsd/dev/pong_cpu_perf.c			standard
++bsd/dev/pong_pogo.c			standard
++bsd/dev/pong_haptic.c			standard
++bsd/dev/pong_usbhost.c			standard
++bsd/dev/pong_usbnet.c			standard
++bsd/dev/pong_usbmux.c			standard
++bsd/dev/pong_wifi_link.c		standard
++bsd/dev/pong_wifi_stack.c		standard
++bsd/dev/pong_wifi_tools.c		standard
++bsd/dev/pong_hangwatch.c		standard
++bsd/dev/pong_gpu_gmu.c		standard
++bsd/dev/adreno/AdrenoHfi.c		standard
++bsd/dev/adreno/AdrenoHfiStartup.c		standard
++bsd/dev/adreno/AdrenoHfiVotes.c		standard
++bsd/dev/adreno/A650Gmu.c		standard
++bsd/dev/pong_boot_write.c		standard
++bsd/dev/pong_gpu_probe.c		standard
++bsd/dev/pong_backlight_t970.c		standard
++bsd/dev/pong_adsp.c			standard
++bsd/dev/pong_bt.c			standard
++bsd/dev/pong_camera.c			standard
++bsd/dev/pong_gps.c			standard
++bsd/dev/qbt_transport.c			standard
++bsd/dev/pong_slpi.c			standard
++bsd/dev/pong_ssc.c			standard
++bsd/dev/pong_fastrpc.c			standard
++bsd/dev/qcom/QcomSmem.c			standard
++bsd/dev/qcom/QcomSmp2p.c			standard
++bsd/dev/qcom/QcomGlink.c			standard
++bsd/dev/qcom/QcomQmp.c			standard
++bsd/dev/qcom/QcomMdt.c			standard
++bsd/dev/qcom/QcomRpmh.c			standard
++bsd/dev/qcom/T970Ssc.c			standard
++bsd/dev/qcom/T970Apr.c			standard
++bsd/pthread/pthread_kext.c			standard
++bsd/kern/source_pthread_bootstrap.c			standard
+ bsd/kern/kern_event.c			standard
+ bsd/kern/kern_control.c			optional networking bound-checks
+ bsd/kern/kern_exec.c			standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5bc65a1ea96ffdebaa8fa548674e686892526d97..912be6cf836386cd3812d02b24b87109ddbc2b9a 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1101,7 +1101,21 @@ bsd_init(void)
+ 				native_owner_root_checkpoint(autherr, owner, device);
+ 			}
+ #endif
+-			if (autherr && !owner_authorized) {
++			int pong_development_root = 0;
++#if defined(PONG) && (DEVELOPMENT || DEBUG) && !SECURE_KERNEL
++			/* Explicit development policy for this port's unsealed restore image.
++			 * Keep the APFS auth result visible; never report it as authenticated.
++			 * This opt-in cannot authorize a writable root or a release kernel. */
++			PE_parse_boot_argn("pong_allow_unauthenticated_root", &pong_development_root,
++			    sizeof(pong_development_root));
++			pong_development_root = pong_development_root == 1 &&
++			    PE_i_can_has_debugger(NULL) &&
++			    (vfs_flags(vnode_mount(rootvnode)) & MNT_RDONLY);
++			if (autherr && pong_development_root) {
++				printf("PONG DEVELOPMENT: allow unsealed read-only root; APFS rootauth error=%d\n", autherr);
++			}
++#endif
++			if (autherr && !owner_authorized && !pong_development_root) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
+ #if defined(XNU_OWNER_ROOT_TRUST) && XNU_OWNER_ROOT_TRUST
+@@ -1166,6 +1180,22 @@ bsd_init(void)
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
+ 		devfs_kernel_mount(mounthere);
+ 	}
++#if defined(PONG)
++	extern void pong_buttons_init(void);
++	pong_buttons_init();
++	extern void pong_fts_init(void);
++	pong_fts_init();
++	extern void pong_spen_init(void);
++	pong_spen_init();
++	extern void pong_usb_ctl_init(void);
++	pong_usb_ctl_init();
++	extern void pong_cpu_perf_init(void);
++	pong_cpu_perf_init();
++	extern void pong_pogo_init(void);
++	pong_pogo_init();
++	extern void pong_ipi_late_init(void);
++	pong_ipi_late_init();
++#endif
+ #endif /* DEVFS */
+ 
+ #if CONFIG_BASESYSTEMROOT
+@@ -1294,7 +1324,20 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(PONG) && CONFIG_PERSONAS && (DEVELOPMENT || DEBUG) && !SECURE_KERNEL
++	extern void pong_persona_bootstrap(void);
++	pong_persona_bootstrap();
++#endif
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	extern void pong_heartbeat_init(void);
++	pong_heartbeat_init();
++#endif
+ 	load_init_program(p);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	uint32_t trace_init = 0;
++	if (PE_parse_boot_argn("pong_init_trace", &trace_init, sizeof(trace_init)) && trace_init)
++		printf("Pong init: bsdinit_task completed; returning through AST\n");
++#endif
+ 	lock_trace = 1;
+ }
+ 
+@@ -1322,6 +1365,12 @@ bsd_autoconf(void)
+ 	 */
+ 	extern void native_legacy_display_late_probe(void);
+ 	native_legacy_display_late_probe();
++#endif
++#if defined(PONG) && (DEVELOPMENT || DEBUG) && !SECURE_KERNEL
++	if (result == KERN_SUCCESS) {
++		extern void native_pong_ui_services_start(void);
++		native_pong_ui_services_start();
++	}
+ #endif
+ 	return result;
+ }
+diff --git a/iokit/conf/files b/iokit/conf/files
+index c72c690d7c74bc0c7ac2549e20f6d195dfce9ffd..ff0c9da6c7be1ca470a7e6ded52af80e07a43a3d 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -80,6 +80,15 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+ 
+ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
++iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
++iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
++iokit/Kernel/PongBacklightT970.cpp			optional iokitcpp
++iokit/Kernel/PongBareAccel.cpp			optional iokitcpp
++iokit/Kernel/PongUsbMuxService.cpp		optional iokitcpp
++iokit/Kernel/T970Audio.cpp			optional iokitcpp
++iokit/Kernel/T970AudioService.cpp		optional iokitcpp
++iokit/Kernel/T970IOAudio2.cpp			optional iokitcpp
++iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp
+diff --git a/libkern/conf/files b/libkern/conf/files
+index 70541f7a7ba9ec4b8ef88e12bec281d9f9ef0ecd..7dcaab57e900365199aae7ba0a4f9fb92070d7f8 100644
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -111,6 +111,8 @@ libkern/image4/dlxk.c 		standard
+ libkern/image4/image4_v2.c 		standard
+ 
+ libkern/amfi/amfi.c 		standard
++libkern/amfi/miniamfi.c		standard
++libkern/amfi/miniamfi_entitlements.cpp	standard
+ 
+ libkern/stack_protector.c       standard
+ libkern/ptrauth_utils.c         standard
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 75bbfc1c1a4da193c8ea34ec0c5dcf1b0e640510..4e21078bb8c3dfaaf5c8d674d308b16e1123261e 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -407,3 +407,5 @@ osfmk/corecrypto/ccsha512_ltc_di.c	standard
+ 
+ osfmk/prng/prng_random.c	standard
+ osfmk/prng/entropy.c   standard
++
++osfmk/arm64/pong_ui_exception.c standard
