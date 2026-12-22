@@ -22,6 +22,7 @@ has booted. The 18.7 build on `main` does not use this directory.
     python xnu27/export.py 220-vm               # write one group from the work tree
     python xnu27/build.py --work <dir>          # macOS only; --prepare-only works anywhere with symlinks
     python xnu27/link_kexts.py --kernel <CI kernel> --prelinked <22H374 kernelcache>  # local only: kext names it lacks
+    python xnu27/readback.py --kernel <CI kernel>  # drivers, classes, PAC instructions, kalloc index, slide
 
 Edit in the merge work tree (see `export.py --help`), not in `patches/`. One person per group; do not commit in the
 work tree.
