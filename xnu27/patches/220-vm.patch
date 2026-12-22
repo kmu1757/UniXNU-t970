@@ -1,0 +1,490 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..b28e062ceac8858ecc6f5fd4af1aedb6203b8ab3 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1398,11 +1398,11 @@ volatile dev_t native_owner_cache_carrier_file_device = NODEV;
+ static boolean_t
+ native_owner_shared_cache_carrier(vnode_t process_root, vnode_t file)
+ {
+-	const char *root_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2";
++	const char *root_uuid = XNU_OWNER_ROOT_VOLUME_UUID;
+ #if defined(XNU_OWNER_CACHE_CARRIER_WRONG_UUID) && XNU_OWNER_CACHE_CARRIER_WRONG_UUID
+-	const char *cache_uuid = "9846FE78-2910-4297-AF97-D59BB6F8FC16";
++	const char *cache_uuid = "00000000-0000-0000-0000-000000000000";
+ #else
+-	const char *cache_uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
++	const char *cache_uuid = XNU_OWNER_CACHE_VOLUME_UUID;
+ #endif
+ 	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
+ 	vnode_t expected_parent = NULLVP, device_vnode;
+@@ -1443,6 +1443,134 @@ out:
+ }
+ #endif
+ 
++#if defined(PONG) && defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT && !CONFIG_CSR
++#if !DEVELOPMENT && !DEBUG
++#error The Pong SystemOS shared-region binding is development-only
++#endif
++extern volatile int native_owner_cache_status;
++extern volatile int native_owner_cache_authorized;
++extern volatile int native_owner_cache_root_recheck;
++extern volatile int native_owner_cache_readonly;
++extern volatile uintptr_t native_owner_cache_current_root;
++extern volatile dev_t native_owner_cache_bound_root_device;
++extern volatile dev_t native_owner_cache_selected_device;
++extern volatile dev_t native_owner_cache_mounted_device;
++
++/* The earlier port accepts a Cryptex volume mounted below Preboot. Pong mounts the
++ * UUID-selected SystemOS volume directly at /private/preboot, so validate
++ * that exact mount/device/directory relationship instead of its parent. */
++static boolean_t
++pong_owner_shared_cache_mount(vnode_t process_root, vnode_t file)
++{
++	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
++	vnode_t expected_parent = NULLVP;
++	vnode_t device_vnode = NULLVP;
++	boolean_t authorized = FALSE;
++	dev_t actual = NODEV;
++
++	if (process_root != rootvnode) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: process_root(%p) != rootvnode(%p)\n",
++		    (void *)VM_KERNEL_ADDRPERM(process_root), (void *)VM_KERNEL_ADDRPERM(rootvnode)));
++		return FALSE;
++	}
++	if (!file || vnode_vtype(file) != VREG) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: file=%p type=%d != VREG\n",
++		    (void *)VM_KERNEL_ADDRPERM(file), file ? vnode_vtype(file) : -1));
++		return FALSE;
++	}
++	if (native_owner_cache_status != 0 || !native_owner_cache_authorized ||
++	    !native_owner_cache_root_recheck || !native_owner_cache_readonly) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: flags check failed status=%d auth=%d recheck=%d ro=%d\n",
++		    native_owner_cache_status, native_owner_cache_authorized,
++		    native_owner_cache_root_recheck, native_owner_cache_readonly));
++		return FALSE;
++	}
++	if (native_owner_cache_current_root != (uintptr_t)rootvnode) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: current_root 0x%lx != rootvnode 0x%lx\n",
++		    (unsigned long)native_owner_cache_current_root, (unsigned long)(uintptr_t)rootvnode));
++		return FALSE;
++	}
++	if (native_owner_cache_selected_device == NODEV ||
++	    native_owner_cache_selected_device != native_owner_cache_mounted_device) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: dev mismatch selected=0x%x mounted=0x%x\n",
++		    (int)native_owner_cache_selected_device, (int)native_owner_cache_mounted_device));
++		return FALSE;
++	}
++	mount_t root_mount = vnode_mount(process_root);
++	mount_t cache_mount = vnode_mount(file);
++	int rootful = 0;
++	PE_parse_boot_argn("pong_rootful", &rootful, sizeof(rootful));
++	if (!root_mount || !cache_mount) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: null mount root_mount=%p cache_mount=%p\n",
++		    (void *)VM_KERNEL_ADDRPERM(root_mount), (void *)VM_KERNEL_ADDRPERM(cache_mount)));
++		return FALSE;
++	}
++	if (root_mount == cache_mount) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: root_mount == cache_mount (%p)\n",
++		    (void *)VM_KERNEL_ADDRPERM(root_mount)));
++		return FALSE;
++	}
++	if (!(vfs_flags(root_mount) & MNT_RDONLY) && rootful != 1) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: root_mount not ro (flags=0x%x)\n",
++		    vfs_flags(root_mount)));
++		return FALSE;
++	}
++	if (!(vfs_flags(cache_mount) & MNT_RDONLY)) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: cache_mount not ro (flags=0x%x)\n",
++		    vfs_flags(cache_mount)));
++		return FALSE;
++	}
++	if (strcmp(vfs_statfs(root_mount)->f_fstypename, "apfs") ||
++	    strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs")) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: not apfs (root=%s cache=%s)\n",
++		    vfs_statfs(root_mount)->f_fstypename, vfs_statfs(cache_mount)->f_fstypename));
++		return FALSE;
++	}
++	/* Rootful may remount only the initially UUID-bound OS writable.
++	 * SystemOS and its dyld cache stay read-only on their original device. */
++	device_vnode = vfs_devvp(root_mount);
++	if (!device_vnode) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: no devvp for root_mount\n"));
++		return FALSE;
++	}
++	actual = vnode_specrdev(device_vnode);
++	vnode_put(device_vnode);
++	if (actual == NODEV || actual != native_owner_cache_bound_root_device) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: bound_root_device mismatch actual=0x%x bound=0x%x\n",
++		    (int)actual, (int)native_owner_cache_bound_root_device));
++		return FALSE;
++	}
++	device_vnode = vfs_devvp(cache_mount);
++	if (device_vnode) {
++		actual = vnode_specrdev(device_vnode);
++		vnode_put(device_vnode);
++	}
++	if (actual != native_owner_cache_selected_device) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: cache_mount dev mismatch actual=0x%x selected=0x%x\n",
++		    (int)actual, (int)native_owner_cache_selected_device));
++		return FALSE;
++	}
++	int lookup_err = vnode_lookup(directory, 0, &expected_parent, vfs_context_current());
++	if (lookup_err) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: lookup(%s) failed error=%d\n", directory, lookup_err));
++		return FALSE;
++	}
++	authorized = vnode_vtype(expected_parent) == VDIR &&
++	    vnode_mount(expected_parent) == cache_mount && vnode_parent(file) == expected_parent;
++	if (!authorized) {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: parent check failed type=%d (exp VDIR=%d) mount_match=%d parent_match=%d\n",
++		    vnode_vtype(expected_parent), VDIR,
++		    vnode_mount(expected_parent) == cache_mount,
++		    vnode_parent(file) == expected_parent));
++	} else {
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: authorized PASS for '%s'\n",
++		    file->v_name ? file->v_name : "noname"));
++	}
++	vnode_put(expected_parent);
++	return authorized;
++}
++#endif
++
+ /*
+  * Setup part of _shared_region_map_and_slide().
+  * It had to be broken out of _shared_region_map_and_slide() to
+@@ -1777,10 +1905,16 @@ after_root_check:
+ 		assert(rdir_vp != NULL);
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 		boolean_t owner_carrier = FALSE;
++#endif
++#if defined(PONG) && defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
++		boolean_t pong_owner_cache = FALSE;
+ #endif
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 			owner_carrier = native_owner_shared_cache_carrier(rdir_vp, srfmp->vp);
++#endif
++#if defined(PONG) && defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
++			pong_owner_cache = pong_owner_shared_cache_mount(rdir_vp, srfmp->vp);
+ #endif
+ 			vnode_t preboot_vp = NULL;
+ #if XNU_TARGET_OS_OSX
+@@ -1792,6 +1926,9 @@ after_root_check:
+ 			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount)
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 			    && !owner_carrier
++#endif
++#if defined(PONG) && defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
++			    && !pong_owner_cache
+ #endif
+ 			    ) {
+ 				SHARED_REGION_TRACE_ERROR(
+diff --git a/osfmk/kern/zalloc_internal.h b/osfmk/kern/zalloc_internal.h
+index 3f37b4be9041ed93b2b0c93df7b9087804a83c81..315818678886a5707be36805d770534da5a6dfb5 100644
+--- a/osfmk/kern/zalloc_internal.h
++++ b/osfmk/kern/zalloc_internal.h
+@@ -385,7 +385,7 @@ struct zone {
+ 	spl_t               z_kasan_spl;
+ #endif
+ 
+-#if ZONE_ENABLE_LOGGING || CONFIG_ZLEAKS || KASAN_TBI
++#if ZALLOC_ENABLE_LOGGING || ZONE_ENABLE_LOGGING || CONFIG_ZLEAKS || KASAN_TBI
+ 	/*
+ 	 * the allocation logs are used when:
+ 	 *
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 147488f36ea49f222b3b2d52a1a68c2158b2400f..fe337b73db12939c787dba0577fa8c6e1e530429 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -1244,6 +1244,18 @@ vm_compressor_init(void)
+ 	if (vm_pageout_internal_start() != KERN_SUCCESS) {
+ 		panic("vm_compressor_init: Failed to start the internal pageout thread.");
+ 	}
++#if DEVELOPMENT || DEBUG
++	boolean_t pong_disable_swap = FALSE;
++	if (PE_parse_boot_argn("pong_disable_swap", &pong_disable_swap, sizeof(pong_disable_swap)) &&
++	    pong_disable_swap) {
++		/* Keep the in-memory compressor, but omit all swap backing-store workers. */
++		vm_config.swap_is_present = FALSE;
++		vm_config.swap_is_active = FALSE;
++		vm_config.freezer_swap_is_active = FALSE;
++		vm_config.scavenger_swap_is_active = FALSE;
++		printf("PONG DEVELOPMENT: VM swap disabled by boot argument\n");
++	} else
++#endif
+ 	if (VM_CONFIG_SWAP_IS_PRESENT) {
+ 		vm_compressor_swap_init();
+ 	}
+diff --git a/osfmk/vm/vm_page.h b/osfmk/vm/vm_page.h
+index 08f5e0cd848b588b3d7fd33614c1bd2b3156294b..9136cfa52b56bcd7753515222348116988a999c4 100644
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -433,6 +433,13 @@ extern vm_page_t        vm_pages_end;
+ extern uint32_t         vm_pages_count;
+ #if XNU_VM_HAS_LINEAR_PAGES_ARRAY
+ extern ppnum_t          vm_pages_first_pnum;
++#if defined(PONG)
++__BEGIN_DECLS
++extern unsigned vm_pages_first_pong_index;
++extern unsigned pmap_pong_pa_index(uint64_t pa);
++extern uint64_t pmap_pong_index_pa(unsigned index);
++__END_DECLS
++#endif
+ #endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
+ 
+ 
+@@ -553,7 +560,11 @@ VM_PAGE_GET_PHYS_PAGE(const struct vm_page *m)
+ 	if (vm_page_in_array(m)) {
+ 		uintptr_t index = (uintptr_t)(m - vm_pages_array_internal());
+ 
++#if defined(PONG)
++		return (ppnum_t)(pmap_pong_index_pa(vm_pages_first_pong_index + index) >> PAGE_SHIFT);
++#else
+ 		return (ppnum_t)(vm_pages_first_pnum + index);
++#endif
+ 	}
+ #endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
+ 	return ((const struct vm_page_with_ppnum *)m)->vmp_phys_page;
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 8bebebb4043c105c98741ea8f5f91092abaa8f08..c715673dbad98f6c602e636ad2ca698b8353b3a2 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -384,6 +384,11 @@ SECURITY_READ_ONLY_LATE(uint32_t)  vm_pages_count;
+ #endif /* XNU_VM_HAS_DELAYED_PAGES */
+ #if XNU_VM_HAS_LINEAR_PAGES_ARRAY
+ SECURITY_READ_ONLY_LATE(ppnum_t)   vm_pages_first_pnum;
++#if defined(PONG)
++SECURITY_READ_ONLY_LATE(unsigned) vm_pages_first_pong_index = UINT32_MAX;
++/* gts7xlwifi: pages of a /chosen/t970-dram-holes range, kept in vm_pages but never freed. */
++extern bool t970_pmap_page_in_hole(ppnum_t pn);
++#endif
+ #endif /* XNU_VM_HAS_LINEAR_PAGES_ARRAY */
+ #if HAS_MTE
+ SECURITY_READ_ONLY_LATE(vm_page_t) vm_pages_tag_storage;
+@@ -2749,6 +2754,9 @@ pmap_startup(
+ #if XNU_VM_HAS_LINEAR_PAGES_ARRAY
+ 		if (i == 0) {
+ 			vm_pages_first_pnum = phys_page;
++#if defined(PONG)
++			vm_pages_first_pong_index = pmap_pong_pa_index((uint64_t)phys_page << PAGE_SHIFT);
++#endif
+ 			patch_low_glo_vm_page_info(vm_pages, vm_pages_end,
+ 			    vm_pages_first_pnum);
+ #if HAS_MTE
+@@ -2769,6 +2777,13 @@ pmap_startup(
+ 
+ 		++vm_pages_count;
+ 		vm_page_init(vm_page_get(i), phys_page);
++#if defined(PONG)
++		if (t970_pmap_page_in_hole(phys_page)) {
++			/* gts7xlwifi: in vm_pages, never freed (the release loop below skips vmp_error pages). */
++			vm_page_get(i)->vmp_error = TRUE;
++			continue;
++		}
++#endif
+ 		if (fillval) {
+ 			fillPage(phys_page, fillval);
+ 		}
+@@ -3118,7 +3133,7 @@ vm_pages_radix_insert(ppnum_t pnum, vm_page_t page)
+ }
+ 
+ __abortlike
+-static void
++static void __unused
+ vm_page_for_ppnum_panic(ppnum_t pnum)
+ {
+ 	if (pnum < pmap_first_pnum) {
+@@ -3137,6 +3152,17 @@ vm_page_find_canonical(ppnum_t pnum)
+ 	vm_page_radix_ptr_t  ptr;
+ 	uint32_t level, index;
+ 
++#if defined(PONG)
++	/* DRAM is in several ranges, so the array index is the dense index of the page and not a distance in pnums. */
++	const unsigned dense = pmap_pong_pa_index((uint64_t)pnum << PAGE_SHIFT);
++	if (dense == UINT32_MAX) {
++		return VM_PAGE_NULL;
++	}
++	if (dense >= vm_pages_first_pong_index) {
++		index = dense - vm_pages_first_pong_index;
++		return index < vm_pages_count ? vm_page_get(index) : VM_PAGE_NULL;
++	}
++#else
+ 	if (pnum < pmap_first_pnum) {
+ 		vm_page_for_ppnum_panic(pnum);
+ 	}
+@@ -3152,6 +3178,7 @@ vm_page_find_canonical(ppnum_t pnum)
+ 	if (__probable(pnum >= vm_pages_first_pnum)) {
+ 		return vm_page_get(pnum - vm_pages_first_pnum);
+ 	}
++#endif
+ 
+ 	index = pnum - pmap_first_pnum;
+ 	node  = vm_pages_radix_load_root(&level);
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 451f335769ab8746f96e27d560c20d97a120264f..3dfe7951b01ba22ccd2efcc16cc44905f733905a 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -94,7 +94,8 @@
+ int shared_region_version = 3;
+ 
+ /* trace level, output is sent to the system log file */
+-int shared_region_trace_level = SHARED_REGION_TRACE_ERROR_LVL;
++TUNABLE_WRITEABLE(int, shared_region_trace_level, "shared_region_trace_level", SHARED_REGION_TRACE_ERROR_LVL);
++TUNABLE_WRITEABLE(int, pong_sr_quiet, "pong_sr_quiet", 0);
+ 
+ /* should local (non-chroot) shared regions persist when no task uses them ? */
+ int shared_region_persistence = 0;      /* no by default */
+@@ -1088,6 +1089,16 @@ vm_shared_region_start_address(
+ 		*start_address = sr_base_address + sr_first_mapping;
+ 	}
+ 
++	SHARED_REGION_TRACE_SR_INFO(
++		("shared_region: %p start_address(sr=%p base=0x%llx first=0x%llx in_prog=%p ref=%d) -> kr=0x%x start=0x%llx\n",
++		(void *)VM_KERNEL_ADDRPERM(current_thread()),
++		(void *)VM_KERNEL_ADDRPERM(shared_region),
++		(uint64_t)sr_base_address,
++		(uint64_t)sr_first_mapping,
++		(void *)VM_KERNEL_ADDRPERM(shared_region->sr_mapping_in_progress),
++		shared_region->sr_ref_count,
++		kr,
++		(kr == KERN_SUCCESS) ? (uint64_t)*start_address : 0ULL));
+ 
+ 	vm_shared_region_unlock();
+ 
+@@ -1523,9 +1534,13 @@ vm_shared_region_map_file_setup(
+ 	sr_map = sr_mem_entry->backing.map;
+ 	sr_base_address = shared_region->sr_base_address;
+ 
+-	SHARED_REGION_TRACE_DEBUG(
+-		("shared_region: -> map(%p)\n",
+-		(void *)VM_KERNEL_ADDRPERM(shared_region)));
++	SHARED_REGION_TRACE_SR_INFO(
++		("shared_region: %p map_file_setup(sr=%p nfiles=%d base=0x%llx first=0x%llx)\n",
++		(void *)VM_KERNEL_ADDRPERM(current_thread()),
++		(void *)VM_KERNEL_ADDRPERM(shared_region),
++		sr_file_mappings_count,
++		(uint64_t)sr_base_address,
++		(uint64_t)shared_region->sr_first_mapping));
+ 
+ 	mappings_count = 0;
+ 	mappings = NULL;
+@@ -1727,7 +1742,7 @@ vm_shared_region_map_file_setup(
+ 
+ 		/* establish the mappings for that file */
+ 		for (i = 0; i < mappings_count; i++) {
+-			SHARED_REGION_TRACE_INFO(
++			SHARED_REGION_TRACE_SR_INFO(
+ 				("shared_region: mapping[%d]: "
+ 				"address:0x%016llx size:0x%016llx offset:0x%016llx "
+ 				"maxprot:0x%x prot:0x%x\n",
+@@ -1862,6 +1877,11 @@ vm_shared_region_map_file_setup(
+ 
+ 				if (shared_region->sr_first_mapping == (mach_vm_offset_t)-1) {
+ 					shared_region->sr_first_mapping = target_address;
++					SHARED_REGION_TRACE_SR_INFO(
++						("shared_region: %p sr_first_mapping set to 0x%llx (target=0x%llx)\n",
++						(void *)VM_KERNEL_ADDRPERM(current_thread()),
++						(uint64_t)shared_region->sr_first_mapping,
++						(uint64_t)target_address));
+ 				}
+ 
+ 				if (*mappings_to_slide_cnt > 0 &&
+@@ -2477,9 +2497,10 @@ vm_shared_region_enter(
+ 	kern_return_t           kr;
+ 	vm_shared_region_t      shared_region;
+ 
+-	SHARED_REGION_TRACE_DEBUG(
+-		("shared_region: -> "
++	SHARED_REGION_TRACE_SR_INFO(
++		("shared_region: %p -> "
+ 		"enter(map=%p,task=%p,root=%p,cpu=<%d,%d>,64bit=%d,driverkit=%d)\n",
++		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+ 		(void *)VM_KERNEL_ADDRPERM(map),
+ 		(void *)VM_KERNEL_ADDRPERM(task),
+ 		(void *)VM_KERNEL_ADDRPERM(fsroot),
+@@ -2503,6 +2524,16 @@ vm_shared_region_enter(
+ 
+ 	kr = vm_shared_region_insert_placeholder(map, shared_region);
+ 
++	SHARED_REGION_TRACE_SR_INFO(
++		("shared_region: %p enter(map=%p,task=%p) placeholder kr=0x%x sr=%p (base=0x%llx first=0x%llx)\n",
++		(void *)VM_KERNEL_ADDRPERM(current_thread()),
++		(void *)VM_KERNEL_ADDRPERM(map),
++		(void *)VM_KERNEL_ADDRPERM(task),
++		kr,
++		(void *)VM_KERNEL_ADDRPERM(shared_region),
++		(uint64_t)shared_region->sr_base_address,
++		(uint64_t)shared_region->sr_first_mapping));
++
+ 	if (kr == KERN_SUCCESS) {
+ 		/* let the task use that shared region */
+ 		vm_shared_region_set(task, shared_region);
+@@ -2512,13 +2543,6 @@ vm_shared_region_enter(
+ 		vm_shared_region_set(task, NULL);
+ 	}
+ 
+-	SHARED_REGION_TRACE_DEBUG(
+-		("shared_region: enter(%p,%p,%p,%d,%d,%d,%d,%d) <- 0x%x\n",
+-		(void *)VM_KERNEL_ADDRPERM(map),
+-		(void *)VM_KERNEL_ADDRPERM(task),
+-		(void *)VM_KERNEL_ADDRPERM(fsroot),
+-		cpu, cpu_subtype, is_64bit, reslide, is_driverkit,
+-		kr));
+ 	return kr;
+ }
+ 
+@@ -3349,6 +3373,9 @@ vm_shared_region_slide_page_v3(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* __has_feature(ptrauth_calls) */
++			/* Nothing to sign with: store the rebased pointer plain, or the raw slide info would stay in the page. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3568,6 +3595,9 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* __has_feature(ptrauth_calls) */
++			/* Nothing to sign with: store the rebased pointer plain, or the raw slide info would stay in the page. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+@@ -3654,6 +3684,9 @@ vm_shared_region_slide_part_v5(
+ 				} else {
+ 					memcpy(rebaseLocation, &value, sizeof(value));
+ 				}
++#else /* __has_feature(ptrauth_calls) */
++				/* Nothing to sign with: store the rebased pointer plain, or the raw slide info would stay in the page. */
++				memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 			} else {
+ 				value += high8;
+diff --git a/osfmk/vm/vm_shared_region.h b/osfmk/vm/vm_shared_region.h
+index 12bcbf19e083bb076f68f44e74bfc37df08c3e52..7e8aee0514dea7cc94f679a3a7635de39ab68f67 100644
+--- a/osfmk/vm/vm_shared_region.h
++++ b/osfmk/vm/vm_shared_region.h
+@@ -57,6 +57,7 @@ extern int shared_region_debug;
+ #endif /* DEBUG */
+ 
+ extern int shared_region_trace_level;
++extern int pong_sr_quiet;
+ 
+ extern struct vm_shared_region *primary_system_shared_region;
+ 
+@@ -86,6 +87,12 @@ extern struct vm_shared_region *primary_system_shared_region;
+ 	SHARED_REGION_TRACE(SHARED_REGION_TRACE_DEBUG_LVL,      \
+ 	                    args);                              \
+ 	MACRO_END
++#define SHARED_REGION_TRACE_SR_INFO(args)                       \
++	MACRO_BEGIN                                             \
++	if (!pong_sr_quiet && shared_region_trace_level >= SHARED_REGION_TRACE_ERROR_LVL) { \
++	        printf args;                            \
++	}                                               \
++	MACRO_END
+ 
+ typedef struct vm_shared_region *vm_shared_region_t;
+ 
