@@ -1,0 +1,838 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df5d0c6d90 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2978,6 +2978,41 @@ struct execsw {
+  *	<ex_imgact>:???			[anything an imgact can return]
+  *	EDEADLK				Process is being terminated
+  */
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++/* Boot argument pong_exec_var=1: exec /private/var/pong/exec<path> instead of <path> while that file exists, so a program
++ * (a replacement /usr/sbin/BlueTool, ...) is swapped over USB `fsput` without touching the system volume; deleting the file
++ * or dropping the argument brings the original back (z132). Returns a MAXPATHLEN kalloc_data buffer or NULL. */
++#define PONG_EXEC_VAR "/private/var/pong/exec"
++static char *
++exec_overlay_path(const char *path)
++{
++	static int enabled = -1;
++	vnode_t vp = NULLVP;
++	char *alt;
++
++	if (enabled < 0) {
++		int value = 0;
++		enabled = PE_parse_boot_argn("pong_exec_var", &value, sizeof(value)) && value == 1;
++	}
++	if (!enabled || path[0] != '/' || strncmp(path, "/private/var/", 13) == 0 || strncmp(path, "/var/", 5) == 0 ||
++	    sizeof(PONG_EXEC_VAR) + strlen(path) > MAXPATHLEN) {
++		return NULL;
++	}
++	alt = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (alt == NULL) {
++		return NULL;
++	}
++	strlcpy(alt, PONG_EXEC_VAR, MAXPATHLEN);
++	strlcat(alt, path, MAXPATHLEN);
++	if (vnode_lookup(alt, 0, &vp, vfs_context_kernel()) != 0) {
++		kfree_data(alt, MAXPATHLEN);
++		return NULL;
++	}
++	vnode_put(vp);
++	return alt;
++}
++#endif
++
+ static int
+ exec_activate_image(struct image_params *imgp)
+ {
+@@ -2988,6 +3023,7 @@ exec_activate_image(struct image_params *imgp)
+ 	int once = 1;   /* save SGUID-ness for interpreted files */
+ 	int i;
+ 	int itercount = 0;
++	char *overlay = NULL;   /* pong_exec_var: the Data volume copy looked up instead of excpath */
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+ 
+ 	/*
+@@ -3024,8 +3060,11 @@ exec_activate_image(struct image_params *imgp)
+ 
+ 	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	overlay = exec_overlay_path(excpath);
++#endif
+ 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
+-	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
++	    UIO_SYSSPACE, CAST_USER_ADDR_T(overlay ? overlay : excpath), imgp->ip_vfs_context);
+ 
+ again:
+ 	error = namei(ndp);
+@@ -3172,6 +3211,9 @@ bad_notrans:
+ 		nameidone(imgp->ip_ndp);
+ 	}
+ 	kfree_type(struct nameidata, ndp);
++	if (overlay) {
++		kfree_data(overlay, MAXPATHLEN);
++	}
+ 
+ 	return error;
+ }
+@@ -3556,6 +3598,44 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++/* Adapted from the earlier port: expose service output redirected to /dev/null.
++ * This only changes posix_spawn file actions, never PID 1's exec descriptors. */
++static TUNABLE(uint32_t, exec_applog, "applog", 0);
++static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
++
++/* The earlier port's selected-program os_log route also covers services started by
++ * xpcproxy rather than our launchd plists. Leave all other environments alone;
++ * applog=2 is the explicit, expensive all-program mode. */
++static bool
++exec_applog_oslog(struct image_params *imgp)
++{
++	const char *p = exec_applog_name;
++	if (exec_applog >= 2) return true;
++	if (!exec_applog || !*p || imgp->ip_ndp == NULL) return false;
++	const char *name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	if (name == NULL) return false;
++	const char *base = strrchr(name, '/');
++	if (base != NULL) name = base + 1;
++	while (*p) {
++		const char *word = p;
++		while (*p && *p != ',') p++;
++		size_t length = (size_t)(p - word);
++		if (length && strncmp(name, word, length) == 0) return true;
++		if (*p) p++;
++	}
++	return false;
++}
++
++static const char *
++exec_applog_path(int fd, const char *path)
++{
++	if (exec_applog && (fd == 1 || fd == 2) && strcmp(path, "/dev/null") == 0) {
++		return "/dev/console";
++	}
++	return path;
++}
++#endif
+ 
+ /*
+  * exec_handle_file_actions
+@@ -3627,7 +3707,11 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+ 			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
+ 
+ 			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++			    CAST_USER_ADDR_T(exec_applog_path(psfa->psfaa_filedes, psfa->psfaa_openargs.psfao_path)),
++#else
+ 			    CAST_USER_ADDR_T(psfa->psfaa_openargs.psfao_path),
++#endif
+ 			    imgp->ip_vfs_context);
+ 
+ 			error = open1(imgp->ip_vfs_context, ndp,
+@@ -6782,6 +6866,105 @@ bad:
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++/* The earlier port's per-program compatibility-library insertion. Keep a bounded,
++ * locked snapshot: root may update configuration while another task execs. */
++static char exec_inject_conf[1024];
++static LCK_MTX_DECLARE_ATTR(exec_inject_lock, &proc_lck_grp, &proc_lck_attr);
++
++static int
++sysctl_exec_inject(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	char conf[sizeof(exec_inject_conf)];
++	int changed = 0;
++	lck_mtx_lock(&exec_inject_lock);
++	strlcpy(conf, exec_inject_conf, sizeof(conf));
++	lck_mtx_unlock(&exec_inject_lock);
++	int error = sysctl_io_string(req, conf, sizeof(conf), 0, &changed);
++	if (error == 0 && changed) {
++		lck_mtx_lock(&exec_inject_lock);
++		strlcpy(exec_inject_conf, conf, sizeof(exec_inject_conf));
++		lck_mtx_unlock(&exec_inject_lock);
++	}
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, exec_inject, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_exec_inject, "A", "LIBRARY NAME... [; LIBRARY NAME...]");
++
++/* Boot argument pong_ui18_var=1: insert every /pong/<name> library (libpong-ui18, libpong-usb18, the audio codecs) from
++ * /private/var/pong/<name> on the Data volume (put there over USB `fsput`) instead of the read-only system copy, but only
++ * while that file exists, so a missing file leaves the old library in place (z125, all of /pong/ since z132). */
++#define PONG_LIB_SYS "/pong/"
++#define PONG_LIB_VAR "/private/var/pong/"
++static bool
++exec_inject_lib_var(const char *library, size_t liblen, char *alt, size_t altsize)
++{
++	static int enabled = -1;
++	vnode_t vp = NULLVP;
++
++	if (enabled < 0) {
++		int value = 0;
++		enabled = PE_parse_boot_argn("pong_ui18_var", &value, sizeof(value)) && value == 1;
++	}
++	if (!enabled || liblen <= sizeof(PONG_LIB_SYS) - 1 || strncmp(library, PONG_LIB_SYS, sizeof(PONG_LIB_SYS) - 1) != 0 ||
++	    sizeof(PONG_LIB_VAR) + liblen - (sizeof(PONG_LIB_SYS) - 1) > altsize) {
++		return false;
++	}
++	strlcpy(alt, PONG_LIB_VAR, altsize);
++	memcpy(alt + sizeof(PONG_LIB_VAR) - 1, library + sizeof(PONG_LIB_SYS) - 1, liblen - (sizeof(PONG_LIB_SYS) - 1));
++	alt[sizeof(PONG_LIB_VAR) - 1 + liblen - (sizeof(PONG_LIB_SYS) - 1)] = 0;
++	if (vnode_lookup(alt, 0, &vp, vfs_context_kernel()) != 0) {
++		return false;
++	}
++	vnode_put(vp);
++	return true;
++}
++
++static bool
++exec_inject_env(struct image_params *imgp, char *env, size_t size)
++{
++	char conf[sizeof(exec_inject_conf)];
++	char alt[160];
++	const char *name, *p;
++	size_t used;
++	bool any = false;
++	if (imgp->ip_ndp == NULL) return false;
++	lck_mtx_lock(&exec_inject_lock);
++	strlcpy(conf, exec_inject_conf, sizeof(conf));
++	lck_mtx_unlock(&exec_inject_lock);
++	p = conf;
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
++	while (*p != 0) {
++		while (*p == ' ' || *p == ';') p++;
++		const char *library = p;
++		while (*p && *p != ' ' && *p != ';') p++;
++		size_t liblen = p - library;
++		bool matched = false;
++		while (*p == ' ') {
++			const char *word = ++p;
++			while (*p && *p != ' ' && *p != ';') p++;
++			if ((size_t)(p - word) == imgp->ip_ndp->ni_cnd.cn_namelen &&
++			    p != word && strncmp(word, name, p - word) == 0) matched = true;
++		}
++		if (matched && exec_inject_lib_var(library, liblen, alt, sizeof(alt))) {
++			library = alt;
++			liblen = strlen(alt);
++		}
++		if (matched && liblen && *library == '/') {
++			if (used + (any ? 1 : 0) + liblen >= size) return false;
++			if (any) env[used++] = ':';
++			memcpy(env + used, library, liblen);
++			used += liblen;
++			env[used] = 0;
++			any = true;
++		}
++	}
++	return any;
++}
++#endif
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -6956,6 +7139,56 @@ exec_extract_strings(struct image_params *imgp)
+ 	}
+ 
+ 	/* Save space for envv[] NULL terminator */
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	{
++		uint32_t pong_exec_trace = 0;
++		if (imgp->ip_ndp && PE_parse_boot_argn("pong_exec_trace", &pong_exec_trace, sizeof(pong_exec_trace)) && pong_exec_trace)
++			printf("Pong exec: pid=%d %.*s\n", proc_getpid(current_proc()),
++			    (int)imgp->ip_ndp->ni_cnd.cn_namelen, imgp->ip_ndp->ni_cnd.cn_nameptr);
++	}
++	{
++		extern int pong_pmsg_exec;
++		extern void pong_ramoops_diagnostic_write(const char *, int);
++		extern uint64_t mach_absolute_time(void);
++		extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++		if (pong_pmsg_exec && imgp->ip_ndp) {
++			uint64_t now_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++			char line[256];
++			int len = snprintf(line, sizeof(line), "Pong exec: pid=%d %.*s +%llums\n",
++			    proc_getpid(current_proc()),
++			    (int)imgp->ip_ndp->ni_cnd.cn_namelen, imgp->ip_ndp->ni_cnd.cn_nameptr,
++			    now_ns / 1000000ULL);
++			if (len > 0) {
++				pong_ramoops_diagnostic_write(line, len < (int)sizeof(line) ? len : (int)sizeof(line) - 1);
++			}
++		}
++	}
++	char inject_env[512];
++	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++		if (error) goto bad;
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++#endif
++	/* Account for the extra string and pointer exactly as for caller envv. */
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	if (exec_applog_oslog(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T("OS_ACTIVITY_DT_MODE=YES"), UIO_SYSSPACE, TRUE);
++		if (error) goto bad;
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++#endif
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+ 		goto bad;
+@@ -8002,7 +8235,11 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+ #if !DEVELOPMENT && !DEBUG
+ #error The offline owner cache mount is a development instrument
+ #endif
++#if defined(XNU_PONG_APFS_DEBUG) && XNU_PONG_APFS_DEBUG
++extern int native_pong_ufs_volume_device(const char *, int, dev_t *, char *, size_t);
++#else
+ extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
++#endif
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
+ #endif
+@@ -8010,7 +8247,9 @@ extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const
+ extern void commpage_update_dyld_flags(uint64_t);
+ volatile uint64_t native_owner_cache_dyld_flags = 0;
+ #endif
++#if !defined(XNU_PONG_APFS_DEBUG) || !XNU_PONG_APFS_DEBUG
+ extern int native_verified_block_root_authorized(dev_t);
++#endif
+ volatile int native_owner_cache_stage = 0;
+ volatile int native_owner_cache_status = -1;
+ volatile int native_owner_cache_mount_status = -1;
+@@ -8020,6 +8259,7 @@ volatile int native_owner_cache_root_recheck = 0;
+ volatile uint64_t native_owner_cache_actual_mount_flags = 0;
+ volatile uintptr_t native_owner_cache_original_root = 0;
+ volatile uintptr_t native_owner_cache_current_root = 0;
++volatile dev_t native_owner_cache_bound_root_device = NODEV;
+ volatile int native_owner_cache_native_union = 0;
+ volatile dev_t native_owner_cache_selected_device = NODEV;
+ volatile dev_t native_owner_cache_mounted_device = NODEV;
+@@ -8035,9 +8275,13 @@ static int
+ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ {
+ #ifndef XNU_OWNER_CACHE_VOLUME_UUID
+-#define XNU_OWNER_CACHE_VOLUME_UUID "7A23BAC7-E86D-4DF4-B181-E6D80F212AE5"
++#error Supply the observed Pong SystemOS volume UUID in the build configuration
+ #endif
+ 	const char *volume = XNU_OWNER_CACHE_VOLUME_UUID;
++	#ifndef XNU_OWNER_ROOT_VOLUME_UUID
++#error Supply the observed OS volume UUID in the build configuration
++#endif
++	const char *root_volume = XNU_OWNER_ROOT_VOLUME_UUID;
+ #if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+ #if !CONFIG_UNION_MOUNTS
+ #error The owner composition requires the original native union-mount implementation
+@@ -8047,19 +8291,22 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	const char *mountpoint = "/private/preboot";
+ #endif
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+-	const char *environment = "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld";
++	const char *environment = "DYLD_SHARED_CACHE_DIR=/private/preboot/System/Library/Caches/com.apple.dyld/";
+ #endif
+ 	vnode_t original_os_root = rootvnode;
+ 	native_owner_cache_original_root = (uintptr_t)original_os_root;
+-	mount_t root_mount = vnode_mount(original_os_root);
+-	vnode_t device_vnode = vfs_devvp(root_mount);
++	printf("PONG APFS: owner handoff enter root=%p\n", original_os_root);
++	mount_t root_mount = original_os_root ? vnode_mount(original_os_root) : NULL;
++	vnode_t device_vnode = root_mount ? vfs_devvp(root_mount) : NULL;
+ 	dev_t root_device = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
+ 	dev_t selected = NODEV;
++	dev_t expected_root = NODEV;
+ 	vnode_t mounted_root = NULLVP;
+ 	int error = EAUTH, root_authorized = 0, cache_authorized = 0;
+ 	int32_t result = 0;
+ 	user64_addr_t spec = scratch + 0x160;
+ 	char device_path[64] = {0};
++	char root_device_path[64] = {0};
+ 	uint8_t mount_data[0x150] = {0};
+ 	uint64_t mount_flags = MNT_RDONLY;
+ 	uint16_t mount_mode = 1;
+@@ -8079,33 +8326,80 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	request.flags |= MNT_UNION;
+ #endif
+ 	if (device_vnode) vnode_put(device_vnode);
+-	root_authorized = (vfs_flags(root_mount) & MNT_RDONLY) && root_device != NODEV &&
++#if defined(XNU_PONG_APFS_DEBUG) && XNU_PONG_APFS_DEBUG
++	root_authorized = root_mount && (vfs_flags(root_mount) & MNT_RDONLY) && root_device != NODEV &&
++	    native_pong_ufs_volume_device(root_volume, 0, &expected_root, root_device_path,
++	        sizeof(root_device_path)) && expected_root == root_device;
++#else
++	expected_root = root_device;
++	root_authorized = root_mount && (vfs_flags(root_mount) & MNT_RDONLY) && root_device != NODEV &&
+ 	    native_verified_block_root_authorized(root_device);
+-	if (!root_authorized) goto done;
++#endif
++	if (!root_authorized) {
++		printf("PONG APFS: OS root binding SKIP dev=%x flags=%llx\n",
++		    (unsigned)root_device,
++		    (unsigned long long)(root_mount ? vfs_flags(root_mount) : 0));
++		goto done;
++	}
++	native_owner_cache_bound_root_device = root_device;
++	printf("PONG APFS: OS root binding PASS dev=%x\n", (unsigned)root_device);
+ 	native_owner_cache_stage = 1;
++#if defined(XNU_PONG_APFS_DEBUG) && XNU_PONG_APFS_DEBUG
++	if (!native_pong_ufs_volume_device(volume, 1, &selected, device_path,
++	    sizeof(device_path))) {
++ 		printf("PONG APFS: SystemOS UUID/window lookup SKIP\n");
++ 		goto done;
++ 	}
++#else
+ 	if (!native_verified_block_volume_device(volume, &selected, device_path,
+ 	    sizeof(device_path))) goto done;
++#endif
++	printf("PONG APFS: SystemOS selected dev=%x path=%s\n", (unsigned)selected, device_path);
+ 	strlcpy(native_owner_cache_device_path, device_path, sizeof(native_owner_cache_device_path));
+ 	native_owner_cache_selected_device = selected;
+ 	native_owner_cache_stage = 2;
++	printf("PONG APFS: SystemOS mount request prepare mountpoint=%s flags=%x\n",
++	    mountpoint, (unsigned)request.flags);
+ 	/* Exact user-mount payload already qualified against this original APFS. */
+ 	memcpy(mount_data, &spec, sizeof(spec));
+ 	memcpy(mount_data + 8, &mount_flags, sizeof(mount_flags));
+ 	memcpy(mount_data + 16, &mount_mode, sizeof(mount_mode));
+ 	memcpy(mount_data + 0x144, &anonymous_owner, sizeof(anonymous_owner));
+ 	memcpy(mount_data + 0x148, &anonymous_owner, sizeof(anonymous_owner));
+-	if ((error = copyout("apfs", request.type, 5)) != 0 ||
+-	    (error = copyout(mountpoint, request.path, strlen(mountpoint) + 1)) != 0 ||
+-	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
+-	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) goto done;
++	printf("PONG APFS: SystemOS copyout type begin\n");
++	if ((error = copyout("apfs", request.type, 5)) != 0) {
++		printf("PONG APFS: mount type copyout failed error=%d\n", error);
++		goto done;
++	}
++	printf("PONG APFS: SystemOS copyout path begin\n");
++	if ((error = copyout(mountpoint, request.path, strlen(mountpoint) + 1)) != 0) {
++		printf("PONG APFS: mount path copyout failed error=%d\n", error);
++		goto done;
++	}
++	printf("PONG APFS: SystemOS copyout device begin\n");
++	if ((error = copyout(device_path, spec, strlen(device_path) + 1)) != 0) {
++		printf("PONG APFS: device path copyout failed error=%d\n", error);
++		goto done;
++	}
++	printf("PONG APFS: SystemOS copyout mount-data begin\n");
++	if ((error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) {
++		printf("PONG APFS: mount data copyout failed error=%d\n", error);
++		goto done;
++	}
+ 	native_owner_cache_stage = 3;
++	printf("PONG APFS: SystemOS mount payload ready\n");
++	printf("PONG APFS: SystemOS mount enter path=%s dev=%x flags=%x\n",
++	    mountpoint, (unsigned)selected, (unsigned)request.flags);
+ 	error = mount(p, &request, &result);
+ 	native_owner_cache_mount_status = error;
++	printf("PONG APFS: SystemOS mount return error=%d result=%d\n", error, result);
+ 	if (error) goto done;
+ 	native_owner_cache_stage = 4;
+ 	error = vnode_lookup(mountpoint, 0, &mounted_root, vfs_context_current());
++	printf("PONG APFS: SystemOS root lookup error=%d vnode=%p\n", error, mounted_root);
+ 	if (error) goto done;
+ 	mount_t cache_mount = vnode_mount(mounted_root);
++	if (!cache_mount) { error = ENXIO; goto done; }
+ 	device_vnode = vfs_devvp(cache_mount);
+ 	dev_t actual = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
+ 	if (device_vnode) vnode_put(device_vnode);
+@@ -8117,14 +8411,43 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	int native_union = (vfs_flags(cache_mount) & MNT_UNION) &&
+ 	    vnode_mountedhere(original_os_root) == cache_mount && rootvnode == mounted_root;
+ 	native_owner_cache_native_union = native_union;
++	printf("PONG APFS: SystemOS mounted dev=%x ro=%d union=%d flags=%llx\n",
++	    (unsigned)actual, readonly, native_union,
++	    (unsigned long long)vfs_flags(cache_mount));
++#if defined(XNU_PONG_APFS_DEBUG) && XNU_PONG_APFS_DEBUG
++	dev_t expected_cache = NODEV;
++	char expected_cache_path[64] = {0};
++	cache_authorized = readonly && actual == selected &&
++	    !strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs") &&
++	    native_pong_ufs_volume_device(volume, 1, &expected_cache, expected_cache_path,
++	        sizeof(expected_cache_path)) && expected_cache == selected;
++#else
+ 	cache_authorized = readonly && actual == selected &&
+ 	    !strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs") && native_verified_block_root_authorized(actual);
++#endif
+ #if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+ 	cache_authorized = cache_authorized && native_union;
+ #endif
+ 	if (!cache_authorized) { error = EAUTH; goto done; }
+ 	native_owner_cache_stage = 5;
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
++#if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
++	/* Report only: the 18.7 SystemOS holds an arm64 cache, an A12 or later one an arm64e cache. */
++	static const char * const shared_cache_paths[] = {
++		"/private/preboot/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++		"/private/preboot/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
++	};
++	for (size_t i = 0; i < sizeof(shared_cache_paths) / sizeof(shared_cache_paths[0]); i++) {
++		vnode_t shared_cache_vp = NULLVP;
++		int shared_cache_error = vnode_lookup(shared_cache_paths[i], 0, &shared_cache_vp,
++		    vfs_context_current());
++		printf("PONG APFS: shared cache path probe %s error=%d\n",
++		    strrchr(shared_cache_paths[i], '/') + 1, shared_cache_error);
++		if (!shared_cache_error) vnode_put(shared_cache_vp);
++	}
++	printf("PONG APFS: launchd shared cache directory=%s\n",
++	    environment + sizeof("DYLD_SHARED_CACHE_DIR=") - 1);
++#endif
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+ 	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
+ #if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
+@@ -8137,12 +8460,20 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	native_owner_cache_stage = 6;
+ done:
+ 	if (mounted_root) vnode_put(mounted_root);
++#if defined(XNU_PONG_APFS_DEBUG) && XNU_PONG_APFS_DEBUG
++	dev_t root_rechecked_device = NODEV;
++	char root_recheck_path[64] = {0};
++	int root_recheck = root_authorized &&
++	    native_pong_ufs_volume_device(root_volume, 0, &root_rechecked_device,
++	        root_recheck_path, sizeof(root_recheck_path)) && root_rechecked_device == expected_root;
++#else
+ 	int root_recheck = root_authorized && native_verified_block_root_authorized(root_device);
++#endif
+ 	native_owner_cache_root_recheck = root_recheck;
+ 	if (!root_recheck) error = EAUTH;
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ 	if (!error && cache_authorized && root_recheck &&
+-	    !native_owner_publish_boot_manifest(root_device, XNU_OWNER_ROOT_VOLUME_UUID,
++	    !native_owner_publish_boot_manifest(root_device, root_volume,
+ 	        selected, volume)) error = EAUTH;
+ #endif
+ #if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
+@@ -8163,13 +8494,22 @@ done:
+ 
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ #if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
+-#error Scratch Data mounting requires the authenticated original OS startup path
++#if !defined(PONG) || !(DEVELOPMENT || DEBUG) || SECURE_KERNEL || !defined(XNU_PONG_APFS_DEBUG) || !XNU_PONG_APFS_DEBUG || !defined(XNU_OWNER_CACHE_MOUNT) || !XNU_OWNER_CACHE_MOUNT
++#error Data requires the Pong development SystemOS mount path
+ #endif
+-#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++#if (!defined(XNU_NATIVE_RAM_BLOCK) || !XNU_NATIVE_RAM_BLOCK) && (!defined(XNU_OWNER_DATA_UFS) || !XNU_OWNER_DATA_UFS)
++#error Select NativeRamBlock or a persistent UFS Data backend
++#endif
++#if (!defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS) && (!defined(XNU_OWNER_CRYPTEX_FILES) || !XNU_OWNER_CRYPTEX_FILES)
++#error Scratch Data requires mounted SystemOS via union or Cryptex files
++#endif
++#endif
++#if (defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK) || (defined(XNU_OWNER_DATA_UFS) && XNU_OWNER_DATA_UFS)
+ #ifndef XNU_OWNER_DATA_VOLUME_UUID
+ #error Supply the observed scratch volume UUID for the IOKit backend
+ #endif
+ extern int native_ram_block_volume_seed(const char *, dev_t *, char *, size_t, uint64_t *, uint64_t *, uint8_t *);
++extern int native_pong_ufs_data_volume_device(const char *, dev_t *, char *, size_t, uint64_t *);
+ #endif
+ extern dev_t mdevlookup(int);
+ extern int mdevgetrange(int, uint64_t *, uint64_t *);
+@@ -8246,7 +8586,11 @@ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const
+  * be part of the Data seed and the seed's persistent store survives a plugin rebuild. Missing directories below /private/var/ngpu are
+  * created. A malformed addon is refused as a whole; a file that cannot be written keeps its old content.
+  * Counters for the boot log: files in the addon (-1 none), files written, files already equal, failures and the last error. */
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ extern int native_ram_block_gpu_addon(const uint8_t **, uint64_t *) __attribute__((weak_import));
++#else
++static int (*const native_ram_block_gpu_addon)(const uint8_t **, uint64_t *) = NULL;   /* no provider, no addon in the payload */
++#endif
+ #include <libkern/zlib.h>
+ /* zlib's state, from kalloc with its size in front (the default allocator of the kernel's zlib is not meant for this). */
+ static voidpf
+@@ -8966,16 +9310,38 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
++	/* Writable Data is selected only after the existing OS/SystemOS handoff. */
++	if (native_owner_cache_status != 0 || !native_owner_cache_authorized ||
++	    !native_owner_cache_root_recheck) {
++		native_owner_data_status = ENXIO;
++		return ENXIO;
++	}
++	printf("PONG APFS: Data prepare enter uuid=%s\n", XNU_OWNER_DATA_VOLUME_UUID);
+ 	uint64_t base = 0, size = 0;
+ 	dev_t device = NODEV;
+ 	int error = EINVAL;
+ 	vnode_t data_root = NULLVP;
+ 	char device_path[64] = "/dev/md0";
+-#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++#if defined(XNU_OWNER_DATA_UFS) && XNU_OWNER_DATA_UFS
++	/* Persistent APFS Data is a real IOMedia beneath the dedicated writable
++	 * SHNGROOT Data window. No md device, seed mapping or RAM fallback. */
++	if (!native_pong_ufs_data_volume_device(XNU_OWNER_DATA_VOLUME_UUID, &device,
++	    device_path, sizeof(device_path), &size)) {
++		printf("PONG APFS: writable UFS Data UUID unavailable\n");
++		error = ENXIO;
++		goto done;
++	}
++	if (!size || (size & 4095)) goto done;
++	bzero(native_owner_data_seed_sha256, sizeof(native_owner_data_seed_sha256));
++#elif defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	/* The typed provider supplies logical seed identity for both dense and
+ 	 * sparse media. A sparse disk has no contiguous logical-byte address. */
+ 	if (!native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, device_path,
+-	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
++	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) {
++		printf("PONG APFS: scratch Data NativeRamBlock UUID unavailable\n");
++		error = ENOENT;
++		goto done;
++	}
+ 	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
+ 	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
+ #else
+@@ -9013,6 +9379,10 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
+ 	if (error) goto done;
+ 	mount_t data_mount = vnode_mount(data_root);
++	if (!data_mount || data_mount == vnode_mount(rootvnode)) {
++		error = ENXIO;
++		goto done;
++	}
+ 	vnode_t device_node = vfs_devvp(data_mount);
+ 	dev_t actual = device_node ? vnode_specrdev(device_node) : NODEV;
+ 	if (device_node) vnode_put(device_node);
+@@ -9117,10 +9487,10 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path,
+ }
+ 
+ static const char * init_programs[] = {
+-#if DEBUG
++#if DEBUG && !defined(PONG)
+ 	"/usr/appleinternal/sbin/launchd.debug",
+ #endif
+-#if DEVELOPMENT || DEBUG
++#if (DEVELOPMENT || DEBUG) && !defined(PONG)
+ 	"/usr/appleinternal/sbin/launchd.development",
+ #endif
+ 	"/sbin/launchd",
+@@ -9170,20 +9540,40 @@ load_init_program(proc_t p)
+ 	exec_log_handle = os_log_create("com.apple.xnu.bsd", "exec");
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+-	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
++	kern_return_t scratch_result = mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
++	if (scratch_result != KERN_SUCCESS) panic("load_init_program: scratch allocation failed: %d", scratch_result);
+ 	user_addr_t init_envp = USER_ADDR_NULL;
++	uint32_t skip_owner_apfs_mounts = 0;
++	if (PE_parse_boot_argn("pong_skip_owner_apfs_mounts", &skip_owner_apfs_mounts,
++	    sizeof(skip_owner_apfs_mounts)) && skip_owner_apfs_mounts == 1) {
++		printf("PONG DEVELOPMENT: optional SystemOS/Data mounts skipped by boot argument\n");
++	} else {
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	boot_progress_stage("SystemOS mount enter");
++	printf("PONG APFS: init owner mount hook entered\n");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+ 	boot_progress_stage("SystemOS mount returned");
+-	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
++	printf("PONG APFS: init owner mount hook returned error=%d stage=%d\n",
++	    cache_error, native_owner_cache_stage);
++	if (cache_error) {
++		printf("PONG DEVELOPMENT: APFS SystemOS union SKIP error=%d stage=%d; continue normal init\n",
++		    cache_error, native_owner_cache_stage);
++	} else {
++		printf("PONG DEVELOPMENT: APFS SystemOS union PASS device=%x\n",
++		    (unsigned)native_owner_cache_selected_device);
++	}
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ 	boot_progress_stage("Data mount enter");
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	boot_progress_stage("Data mount returned");
+-	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	if (data_error) printf("PONG DEVELOPMENT: scratch Data mount SKIP error=%d stage=%d\n",
++	    data_error, native_owner_data_stage);
++	else {
++		printf("PONG APFS: Data mount PASS path=/private/var device=%s rw=%d bytes=%llu\n",
++		    native_owner_data_device_path, !native_owner_data_readonly,
++		    (unsigned long long)native_owner_data_seed_size);
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+ 	boot_progress_stage("temporary watchdog launch policy enter");
+@@ -9191,7 +9581,9 @@ load_init_program(proc_t p)
+ 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+ 	boot_progress_stage("temporary watchdog launch policy ready");
+ #endif
++	}
+ #endif
++	}
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
+@@ -9238,6 +9630,21 @@ load_init_program(proc_t p)
+ 	}
+ #endif
+ 
++#if defined(PONG) && (DEVELOPMENT || DEBUG) && !SECURE_KERNEL
++	/* Only the matching OS-resident Darwin24 helper may replace init.
++	 * Keep normal exec/signature/error handling. */
++	char pong_init_path[128];
++	if (PE_parse_boot_argn("pong_init_path", pong_init_path, sizeof(pong_init_path))) {
++		if (strcmp(pong_init_path, "/pong/init") != 0)
++			panic("Unsupported Pong init path");
++		printf("Pong init: loading helper %s\n", pong_init_path);
++		error = load_init_program_at_path(p, (user_addr_t)scratch_addr, pong_init_path, init_envp);
++		printf("Pong init: helper exec result=%d\n", error);
++		if (error) panic("Pong init helper exec failed, errno %d", error);
++		return;
++	}
++#endif
++
+ 	error = ENOENT;
+ 	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
+ 		printf("load_init_program: attempting to load %s\n", init_programs[i]);
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 961d45680f3561c660041de20430b44031934321..05a7f72c91a6165b61f179b5d2825ee82ab86abc 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -79,6 +79,7 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ #include <sys/ioctl.h>
+ #include <sys/proc_internal.h>
+ #include <sys/proc.h>
+@@ -140,6 +141,66 @@
+ 
+ #include <pexpert/pexpert.h>
+ 
++#if defined(PONG)
++extern void pong_ramoops_diagnostic_write(const char *, int);
++
++/* A write-only, small diagnostic endpoint for the Settings adapter. No
++ * process can read kernel memory or choose a physical address through it.
++ * Resolve its MIB once in userspace before installing fatal signal handlers.
++ */
++/* The latest lines, for the USB `gpudiag` command (z93): the Metal plugin reports here and pmsg needs TWRP to read. */
++static char pong_diag_ring[8][200];
++static uint32_t pong_diag_next;
++int pong_gpu_diag_usb(char *reply, size_t cap);
++int
++pong_gpu_diag_usb(char *reply, size_t cap)
++{
++	size_t o = 0;
++	uint32_t n = os_atomic_load(&pong_diag_next, relaxed);
++
++	o += (size_t)snprintf(reply, cap, "gpudiag: %u lines\n", n);
++	for (uint32_t i = n > 8 ? n - 8 : 0; i < n && o + 1 < cap; i++) {
++		int w = snprintf(reply + o, cap - o, " %s", pong_diag_ring[i % 8]);
++
++		if (w < 0) {
++			break;
++		}
++		o += (size_t)w;
++	}
++	return 0;
++}
++
++static int
++pong_diagnostic_sysctl SYSCTL_HANDLER_ARGS
++{
++	char text[1024], line[1152];
++	proc_t process = current_proc();
++	if (!process) return EPERM;
++	bool settings = strcmp(process->p_comm, "Preferences") == 0;
++	bool renderer = strcmp(process->p_comm, "backboardd") == 0 ||
++	    strcmp(process->p_comm, "SpringBoard") == 0 ||
++	    strncmp(process->p_comm, "com.apple.WebKi", 15) == 0;   /* WebKit's GPU process runs the Metal plugin too */
++	if (!settings && !renderer) return EPERM;
++	if (!req->newptr || !req->newlen || req->newlen >= sizeof(text)) return EINVAL;
++	int error = SYSCTL_IN(req, text, req->newlen);
++	if (error) return error;
++	text[req->newlen] = 0;
++	int length = snprintf(line, sizeof(line), "%s[%d]: %s\n",
++	    settings ? "PONG SETTINGS" : "PONG GPU", proc_getpid(process), text);
++	if (length > 0) pong_ramoops_diagnostic_write(line,
++	    length < (int)sizeof(line) ? length : (int)sizeof(line)-1);
++	if (length > 0) {
++		uint32_t slot = os_atomic_inc_orig(&pong_diag_next, relaxed);
++
++		(void)strlcpy(pong_diag_ring[slot % 8], line, sizeof(pong_diag_ring[0]));
++	}
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, pong_diagnostic,
++    CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, pong_diagnostic_sysctl, "A", "Pong Settings and renderer failure record");
++#endif
++
+ #include <kdp/kdp_dyld.h>
+ 
+ #include <kern/telemetry.h>
+@@ -2060,6 +2121,59 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	boot_progress_exit(proc_getpid(p),p->p_name,rv,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
++#if defined(PONG)
++	if (strcmp(p->p_comm, "Preferences") == 0) {
++		char line[768];
++		os_reason_t reason = p->p_exit_reason;
++		const char *description = reason ? exit_reason_get_string_desc(reason) : NULL;
++		int length = snprintf(line, sizeof(line),
++		    "PONG SETTINGS EXIT pid=%d signal=%d status=%d namespace=%u code=0x%llx description=%.512s\n",
++		    proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv), reason ? reason->osr_namespace : 0,
++		    reason ? reason->osr_code : 0ULL, description ? description : "none");
++		if (length > 0) pong_ramoops_diagnostic_write(line,
++		    length < (int)sizeof(line) ? length : (int)sizeof(line)-1);
++	}
++	{
++		extern void pong_exit_note(int, const char *, int, uint32_t, uint64_t, const char *);
++		os_reason_t note_reason = p->p_exit_reason;
++		const char *note_description = note_reason ? exit_reason_get_string_desc(note_reason) : NULL;
++		pong_exit_note(proc_getpid(p), p->p_comm, rv, note_reason ? note_reason->osr_namespace : 0,
++		    note_reason ? note_reason->osr_code : 0ULL, note_description);
++	}
++	{
++		uint32_t pong_exit_trace = 0;
++		if (PE_parse_boot_argn("pong_exit_trace", &pong_exit_trace, sizeof(pong_exit_trace)) && pong_exit_trace) {
++			os_reason_t trace_reason = p->p_exit_reason;
++			const char *trace_description = trace_reason ? exit_reason_get_string_desc(trace_reason) : NULL;
++			printf("Pong exit: pid=%d comm=%s signal=%d status=%d ns=%u code=0x%llx %.160s\n",
++			    proc_getpid(p), p->p_comm, WTERMSIG(rv), WEXITSTATUS(rv),
++			    trace_reason ? trace_reason->osr_namespace : 0,
++			    trace_reason ? trace_reason->osr_code : 0ULL, trace_description ? trace_description : "");
++		}
++	}
++	{
++		extern int pong_pmsg_exec;
++		extern void pong_ramoops_diagnostic_write(const char *, int);
++		extern uint64_t mach_absolute_time(void);
++		extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++		if (pong_pmsg_exec) {
++			uint64_t now_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++			os_reason_t reason = p->p_exit_reason;
++			char line[256];
++			int len = snprintf(line, sizeof(line),
++			    "Pong exit: pid=%d comm=%s signal=%d status=%d ns=%u code=0x%llx +%llums\n",
++			    proc_getpid(p), p->p_comm ? p->p_comm : "unknown",
++			    WTERMSIG(rv), WEXITSTATUS(rv),
++			    reason ? reason->osr_namespace : 0,
++			    reason ? reason->osr_code : 0ULL,
++			    now_ns / 1000000ULL);
++			if (len > 0) {
++				pong_ramoops_diagnostic_write(line, len < (int)sizeof(line) ? len : (int)sizeof(line) - 1);
++			}
++		}
++	}
++#endif
+ 
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);

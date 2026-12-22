@@ -19,7 +19,6 @@ TUNABLE_WRITEABLE(int, pong_boot_snapshot, "pong_boot_snapshot", 0);
 TUNABLE_WRITEABLE(int, pong_msg_trace, "pong_msg_trace", 0);
 
 TUNABLE_WRITEABLE(int, pong_cs4k_yield, "pong_cs4k_yield", 0);
-TUNABLE_WRITEABLE(int, pong_cs4k_trust, "pong_cs4k_trust", 0);
 TUNABLE_WRITEABLE(int, pong_cs4k_drop, "pong_cs4k_drop", 0);
 TUNABLE_WRITEABLE(int, pong_mmio_quiet, "pong_mmio_quiet", 0);
 TUNABLE_WRITEABLE(uint32_t, pong_reset_after_chunk, "pong_reset_after_chunk", 0);
@@ -254,10 +253,6 @@ pong_heartbeat_init(void)
 	if (PE_parse_boot_argn("pong_cs4k_yield", &y, sizeof(y))) {
 		pong_cs4k_yield = y;
 	}
-	int tr = 0;
-	if (PE_parse_boot_argn("pong_cs4k_trust", &tr, sizeof(tr))) {
-		pong_cs4k_trust = tr;
-	}
 	int dr = 0;
 	if (PE_parse_boot_argn("pong_cs4k_drop", &dr, sizeof(dr))) {
 		pong_cs4k_drop = dr;
@@ -271,8 +266,8 @@ pong_heartbeat_init(void)
 		pong_reset_after_chunk = rst;
 	}
 
-	printf("[PONG_CS4K_MODE] nocache=1 yield=%d trust=%d drop=%d mmio_quiet=%d reset_chunk=%u\n",
-	    pong_cs4k_yield, pong_cs4k_trust, pong_cs4k_drop, pong_mmio_quiet, pong_reset_after_chunk);
+	printf("[PONG_CS4K_MODE] nocache=1 yield=%d drop=%d mmio_quiet=%d reset_chunk=%u\n",
+	    pong_cs4k_yield, pong_cs4k_drop, pong_mmio_quiet, pong_reset_after_chunk);
 
 	if (pong_heartbeat <= 0 && pong_boot_snapshot <= 0 && pong_msg_trace <= 0) {
 		return;
