@@ -134,7 +134,7 @@ static uint32_t i2c_delay_us = 4; /* Default ~100 kHz (4 us half-cycle) */
  */
 static uint32_t touch_i2c_us = 0, touch_poll_us = 1000;
 static int touch_cluster = 0;
-extern void thread_soft_bind_cluster_type(thread_t thread, char cluster_type);
+extern kern_return_t thread_soft_bind_pset_type(thread_t thread, char pset_type);
 
 /* USB `touch` (pong_fts_status()): since the last call, event reads and their bus time, coordinate events, and the
  * time between one finger's move reports (what UIKit sees as the sample rate). One thread writes; a racing read is
@@ -874,7 +874,10 @@ fts_touch_thread(__unused void *param, __unused wait_result_t wr)
 		i2c_delay_us = touch_i2c_us;
 	}
 	if (touch_cluster == 0) {
-		thread_soft_bind_cluster_type(current_thread(), 'E');
+		kern_return_t kr = thread_soft_bind_pset_type(current_thread(), 'E');
+		if (kr != KERN_SUCCESS) {
+			pmsg_log("[PONG_FTS] run: no E cluster to bind to, kr %d\n", kr);
+		}
 	}
 	pmsg_log("[PONG_FTS] run: half-cycle %u us, poll %u us while moving, cluster %d\n", i2c_delay_us, touch_poll_us,
 	    touch_cluster);
