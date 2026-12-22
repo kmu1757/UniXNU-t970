@@ -1173,7 +1173,7 @@ static void
 ksyn_wqunlock(ksyn_wait_queue_t kwq)
 {
 	/* remove timeout override when rdar://96649414 is addressed */
-	/* pthread_kern->abandon_preemption_disable_measurement(); */
+	pthread_kern->abandon_preemption_disable_measurement();
 	lck_spin_unlock(&kwq->kw_lock);
 }
 
@@ -3730,7 +3730,7 @@ _bsdthread_create(struct proc *p,
 
 	pthread_kern->thread_set_tag(th, THREAD_TAG_PTHREAD);
 
-	/* Convert to immovable thread port, port is not pinned yet */
+	/* Convert to immovable thread port */
 	sright = (void *)pthread_kern->convert_thread_to_port_pinned(th);
 	
 	/* Atomically copyout and pin the thread port */

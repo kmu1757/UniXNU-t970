@@ -1,0 +1,660 @@
+diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
+index 3acfc7b534d1dae9729d11211c5d4480bec3c3ee..eb6f3b670d5e3f412827903de7db89592590cf08 100644
+--- a/bsd/dev/arm/km.c
++++ b/bsd/dev/arm/km.c
+@@ -9,6 +9,10 @@
+  * HISTORY
+  */
+ #include <sys/param.h>
++#if defined(ARM64_BOARD_CONFIG_PONG)
++#include <pexpert/arm64/board_config.h>
++#endif
++extern void pong_init_note(const char *);
+ #include <sys/tty.h>
+ 
+ #include <machine/cons.h>
+@@ -74,6 +78,9 @@ kmopen(dev_t dev, __unused int flag, __unused int devtype, proc_t pp)
+ 
+ 	tp = km_tty[unit];
+ 
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("console kmopen entered");
++#endif
+ 	tty_lock(tp);
+ 
+ 	tp->t_oproc = kmstart;
+@@ -133,6 +140,9 @@ kmopen(dev_t dev, __unused int flag, __unused int devtype, proc_t pp)
+ out:
+ 	tty_unlock(tp);
+ 
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("console kmopen returned");
++#endif
+ 	return ret;
+ }
+ 
+@@ -199,6 +209,13 @@ kmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
+ 		error = EINVAL;
+ 		break;
+ 
++#if defined(PONG)
++	case TIOCSCTTY:
++		/* Shared boot console must survive a daemon/session leader exiting. */
++		error = ENOTTY;
++		break;
++#endif
++
+ 	/* Bodge in the CLOCAL flag as the km device is always local */
+ 	case TIOCSETA_32:
+ 	case TIOCSETAW_32:
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 09067002e672375f3d74f29559eab5ef3b441582..9d96541a8c63d32ca61028d59944e7fe20e65239 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -178,6 +178,17 @@ unix_syscall(
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	static unsigned pong_dispatch_notes;
++	uint32_t trace_init = 0;
++	if (pid == 1 && pong_dispatch_notes < 8 &&
++	    PE_parse_boot_argn("pong_init_trace", &trace_init, sizeof(trace_init)) &&
++	    trace_init && ml_get_interrupts_enabled()) {
++		++pong_dispatch_notes;
++		printf("Pong init: unix syscall dispatch code=%u handler=%p open=%p\n",
++		    code, (void *)callp->sy_call, (void *)open);
++	}
++#endif
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index 00323e6129dae97401b7e44cbc65622c51e38f91..7d348f485179d88aecf5d965ad7ef4baf20f60f0 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2876,8 +2876,65 @@ outdrop:
+ 	return sys_fcntl_outdrop(p, fd, fp, vp, error);
+ }
+ 
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++extern int pong_syscall_trace;
++extern uint64_t mach_absolute_time(void);
++extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++
++static const char *
++pong_fcntl_cmd_name(int cmd)
++{
++	switch (cmd) {
++	case F_DUPFD: return "F_DUPFD";
++	case F_GETFD: return "F_GETFD";
++	case F_SETFD: return "F_SETFD";
++	case F_GETFL: return "F_GETFL";
++	case F_SETFL: return "F_SETFL";
++	case F_GETOWN: return "F_GETOWN";
++	case F_SETOWN: return "F_SETOWN";
++	case F_GETLK: return "F_GETLK";
++	case F_SETLK: return "F_SETLK";
++	case F_SETLKW: return "F_SETLKW";
++	case F_PREALLOCATE: return "F_PREALLOCATE";
++	case F_SETSIZE: return "F_SETSIZE";
++	case F_RDADVISE: return "F_RDADVISE";
++	case F_RDAHEAD: return "F_RDAHEAD";
++	case F_NOCACHE: return "F_NOCACHE";
++	case F_LOG2PHYS: return "F_LOG2PHYS";
++	case F_GETPATH: return "F_GETPATH";
++	case F_ADDFILESIGS: return "F_ADDFILESIGS";
++	case F_ADDFILESIGS_FOR_DYLD_SIM: return "F_ADDFILESIGS_FOR_DYLD_SIM";
++	case F_ADDFILESIGS_RETURN: return "F_ADDFILESIGS_RETURN";
++	case F_ADDFILESIGS_INFO: return "F_ADDFILESIGS_INFO";
++	case F_CHECK_LV: return "F_CHECK_LV";
++	default: return "OTHER";
++	}
++}
++#endif
++
++static int
++sys_fcntl_nocancel_internal(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval);
++
+ int
+ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
++{
++	int error = sys_fcntl_nocancel_internal(p, uap, retval);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	if (pong_syscall_trace && p && proc_pid(p) == 1) {
++		uint64_t ms = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++		printf("[PONG_FCNTL] +%llums [1(%s)] fd=%d cmd=%d(%s) arg=0x%llx -> err=%d retval=%d\n",
++		    ms / 1000000ULL,
++		    p->p_comm ? p->p_comm : "unknown", uap->fd, uap->cmd,
++		    pong_fcntl_cmd_name(uap->cmd), (uint64_t)uap->arg,
++		    error, (retval ? *retval : 0));
++	}
++#endif
++	return error;
++}
++
++static int
++sys_fcntl_nocancel_internal(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ {
+ 	int fd = uap->fd;
+ 	int cmd = uap->cmd;
+@@ -5649,8 +5706,27 @@ sys_close_nocancel(proc_t p, struct close_nocancel_args *uap, __unused int32_t *
+ 	return close_nocancel(p, p_cred, uap->fd);
+ }
+ 
++static int
++close_nocancel_internal(proc_t p, kauth_cred_t p_cred, int fd);
++
+ int
+ close_nocancel(proc_t p, kauth_cred_t p_cred, int fd)
++{
++	int error = close_nocancel_internal(p, p_cred, fd);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	if (pong_syscall_trace && p && proc_pid(p) == 1) {
++		uint64_t ms = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++		printf("[PONG_CLOSE] +%llums [1(%s)] fd=%d -> err=%d\n",
++		    ms / 1000000ULL,
++		    p->p_comm ? p->p_comm : "unknown", fd, error);
++	}
++#endif
++	return error;
++}
++
++static int
++close_nocancel_internal(proc_t p, kauth_cred_t p_cred, int fd)
+ {
+ 	struct fileproc *fp;
+ 
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d99936e8335389fba4f29b4925306ae99070b9..47beb959d5d9edb0cd25fc24643bbb26bc801868 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -954,6 +954,21 @@ bad:
+ 	KERNEL_DEBUG_CONSTANT((BSDDBG_CODE(DBG_BSD_SC_EXTENDED_INFO2, SYS_mmap) | DBG_FUNC_NONE), (uint32_t)(*retval >> 32), (uint32_t)(user_size >> 32),
+ 	    (uint32_t)(file_pos >> 32), (uint32_t)file_pos, 0);
+ #endif /* XNU_TARGET_OS_OSX */
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	extern int pong_syscall_trace;
++	extern uint64_t mach_absolute_time(void);
++	extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++	if (pong_syscall_trace && p && proc_pid(p) == 1) {
++		uint64_t ms = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++		printf("[PONG_MMAP] +%llums [1(%s)] fd=%d addr=0x%llx len=0x%llx prot=0x%x flags=0x%x pos=0x%llx -> err=%d ret=0x%llx\n",
++		    ms / 1000000ULL,
++		    p->p_comm ? p->p_comm : "unknown", fd,
++		    (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(uap->addr),
++		    (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(uap->len),
++		    uap->prot, flags, (uint64_t)uap->pos, error, (uint64_t)*retval);
++	}
++#endif
+ 	return error;
+ }
+ 
+diff --git a/bsd/kern/kern_persona.c b/bsd/kern/kern_persona.c
+index 44f92f58b75d194ff613b5490dab33053cde57a9..7409c02ed294cfbbce6b22f15cf9976308956777 100644
+--- a/bsd/kern/kern_persona.c
++++ b/bsd/kern/kern_persona.c
+@@ -503,6 +503,54 @@ persona_find_all(const char *login, uid_t uid, persona_type_t persona_type,
+ 	return 0;
+ }
+ 
++#if defined(PONG) && (DEVELOPMENT || DEBUG) && !SECURE_KERNEL
++void pong_persona_bootstrap(void);
++
++void
++pong_persona_bootstrap(void)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("pong_software_ui", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	/* Darwin 24 launchd requests a real system-proxy persona even in the
++	 * restore boot policy, where Apple's usermanagerd boot task is skipped.
++	 * It filters persona_info.persona_uid, not the allocated persona ID:
++	 * the system domain requests (uid_t)-1, user/501 requests 501.
++	 * KAUTH_UID_NONE is -101 in Darwin 24 and does not match that request.
++	 * Keep native refcount, adoption and credential semantics for both. */
++	static const struct { const char *name; uid_t uid; } domains[] = {
++		{ "pong-sys", (uid_t)-1 },
++		{ "pong-mobile", 501 },
++	};
++	for (unsigned i = 0; i < sizeof(domains) / sizeof(domains[0]); i++) {
++		struct persona *existing = NULL;
++		size_t count = 1;
++		if (persona_find(domains[i].name, PERSONA_ID_NONE, &existing, &count) == 0) {
++			if (existing) persona_put(existing);
++			continue;
++		}
++		int error = 0;
++		struct persona *proxy = persona_alloc(PERSONA_ID_NONE, domains[i].name,
++		    PERSONA_SYSTEM_PROXY, NULL, domains[i].uid, &error);
++		if (!proxy) {
++			printf("Pong bootstrap: proxy uid=%d allocation failed %d\n", (int)domains[i].uid, error);
++			continue;
++		}
++		error = persona_init_begin(proxy);
++		persona_init_end(proxy, error);
++		if (error) {
++			persona_put(proxy);
++			printf("Pong bootstrap: proxy uid=%d initialization failed %d\n", (int)domains[i].uid, error);
++			continue;
++		}
++		/* Registry retains the initial reference, as kpersona_alloc_syscall. */
++		printf("Pong bootstrap: system-proxy persona ready id=%u uid=%d\n",
++		    proxy->pna_id, (int)domains[i].uid);
++	}
++}
++#endif
++
+ struct persona *
+ persona_proc_get(pid_t pid)
+ {
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 5959fa97241f960fe1ac59be079d6b4426233aeb..ea369b454c085d67355fc9f1e0ecf14c7a8752bc 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3948,7 +3948,19 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		}
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+-		if (!osent) {
++		#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++		/* Darwin24 normally obtains XML through the closed OSEntitlements
++		 * object. Pong's development adapter reads the real embedded blob
++		 * instead, as the Darwin22 csops path did. Never return success with
++		 * the caller's entitlement header left untouched. Keep the native
++		 * blob/special-slot checks and csops short-buffer/error semantics. */
++		if (osent == NULL) {
++			error = csblob_get_entitlements(blob, &start, &length);
++			if (error == 0) error = csops_copy_token(start, length, usize, uaddr);
++			goto out;
++		}
++		#endif
++		if (!osent || amfi == NULL || amfi->OSEntitlements_get_xml == NULL) {
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;
+@@ -3984,7 +3996,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 
+ 		error = csblob_get_der_entitlements(blob, (const CS_GenericBlob **)&start, &length);
+ 		if (error || start == NULL) {
+-			if (amfi && csblob_os_entitlements_get(blob)) {
++			if (amfi && amfi->OSEntitlements_get_transmuted != NULL &&
++			    csblob_os_entitlements_get(blob)) {
+ 				void* osent = csblob_os_entitlements_get(blob);
+ 
+ 				const CS_GenericBlob* transmuted = NULL;
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 4e69064aa24a768033d4664c5b5038b567d1531b..704cc254c707787e61031406a69b9903e86565db 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -85,6 +85,10 @@ static int  sd_openlog(vfs_context_t);
+ static int  sd_closelog(vfs_context_t);
+ static void sd_log(vfs_context_t, const char *, ...);
+ static void proc_shutdown(int only_non_dext);
++/* SM-T970 (bsd/dev/pong_buttons.c): power off / restart through the PMIC; nothing answers PEHaltRestart there. */
++extern void pong_power_down(int howto) __attribute__((weak_import));
++extern void pong_shutdown_failsafe(int howto) __attribute__((weak_import));
++extern void t970_audio_quiesce(void) __attribute__((weak_import));     /* iokit/Kernel/T970Audio.cpp: amplifiers muted and off */
+ static void zprint_panic_info(void);
+ extern void halt_log_enter(const char * what, const void * pc, uint64_t time);
+ 
+@@ -289,6 +293,14 @@ reboot_kernel(int howto, char *message)
+ 
+ 		IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationTerminateDEXTs);
+ 
++		/* the writable volumes are unmounted: bound the time the rest may take */
++		if (pong_shutdown_failsafe) {
++			pong_shutdown_failsafe(howto);
++		}
++		if (t970_audio_quiesce) {
++			t970_audio_quiesce();           /* returns at once when no amplifier was ever set up */
++		}
++
+ 		startTime = mach_absolute_time();
+ 		proc_shutdown(FALSE);
+ 		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
+@@ -352,6 +364,10 @@ force_reboot:
+ 		hostboot_option = HOST_REBOOT_UPSDELAY;
+ 	}
+ 
++	if (pong_power_down) {
++		pong_power_down(howto);                 /* returns only when the board stayed up */
++	}
++
+ 	host_reboot(host_priv_self(), hostboot_option);
+ 	/*
+ 	 * should not be reached
+diff --git a/bsd/kern/qsort.c b/bsd/kern/qsort.c
+index 8d471efb8720dbf6401bc5dbe22fb7e29b20243a..fc90141c613d186847ed314bf4aa54945859d12b 100644
+--- a/bsd/kern/qsort.c
++++ b/bsd/kern/qsort.c
+@@ -122,7 +122,7 @@ qsort(void *a, size_t n, size_t es, int (*cmp)(const void *, const void *))
+ {
+ 	char *pa, *pb, *pc, *pd, *pl, *pm, *pn;
+ 	int swaptype, swap_cnt;
+-	long d, r;
++	long d, r, nl, nr;
+ 
+ loop:   SWAPINIT(a, es);
+ 	swap_cnt = 0;
+@@ -191,16 +191,30 @@ loop:   SWAPINIT(a, es);
+ 	vecswap(a, pb - r, r);
+ 	r = min(pd - pc, pn - pd - es);
+ 	vecswap(pb, pn - r, r);
+-	if ((size_t)(r = pb - pa) > es) {
+-		qsort(a, r / es, es, cmp);
++	nl = pb - pa;
++	nr = pd - pc;
++	if ((size_t)nl > es && (size_t)nr > es) {
++		/* Recurse on smaller partition to bound stack depth to O(log n); iterate larger */
++		if (nl < nr) {
++			qsort(a, (size_t)nl / es, es, cmp);
++			a = pn - nr;
++			n = (size_t)nr / es;
++			goto loop;
++		} else {
++			qsort(pn - nr, (size_t)nr / es, es, cmp);
++			n = (size_t)nl / es;
++			goto loop;
++		}
++	}
++	if ((size_t)nl > es) {
++		n = (size_t)nl / es;
++		goto loop;
+ 	}
+-	if ((size_t)(r = pd - pc) > es) {
+-		/* Iterate rather than recurse to save stack space */
+-		a = pn - r;
+-		n = r / es;
++	if ((size_t)nr > es) {
++		a = pn - nr;
++		n = (size_t)nr / es;
+ 		goto loop;
+ 	}
+-/*		qsort(pn - r, r / es, es, cmp);*/
+ }
+ 
+ /* private KPI */
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index edac75bcde1765bbd7a500064956b2166473e363..d972e795ec235865c4db58e241c378bf89a4bb7c 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -366,7 +366,28 @@ read_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+ 		return EINVAL;
+ 	}
+ 
+-	return readv_internal(p, fd, uio, flags, retval);
++	int error = readv_internal(p, fd, uio, flags, retval);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	extern int pong_syscall_trace;
++	extern uint64_t mach_absolute_time(void);
++	extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++	if (pong_syscall_trace && p && proc_pid(p) == 1) {
++		uint64_t ms = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++		if (flags & FOF_OFFSET) {
++			printf("[PONG_PREAD] +%llums [1(%s)] fd=%d off=0x%llx nbyte=%zu -> err=%d nread=%lld\n",
++			    ms / 1000000ULL,
++			    p->p_comm ? p->p_comm : "unknown", fd, (uint64_t)offset, (size_t)nbyte,
++			    error, (long long)(retval ? *retval : 0));
++		} else {
++			printf("[PONG_READ] +%llums [1(%s)] fd=%d nbyte=%zu -> err=%d nread=%lld\n",
++			    ms / 1000000ULL,
++			    p->p_comm ? p->p_comm : "unknown", fd, (size_t)nbyte,
++			    error, (long long)(retval ? *retval : 0));
++		}
++	}
++#endif
++	return error;
+ }
+ 
+ int
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 646bd330b36cab3753d17ce50a55aa98bca6dc8a..0abe3f052de881f42de3c3b89bfef532cb3dd6cb 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -75,6 +75,8 @@
+ #include <sys/param.h>
+ 
+ #include <IOKit/IOBSD.h>
++#include <pexpert/arm64/board_config.h>
++#include <pexpert/pexpert.h>
+ 
+ #include "bindfs.h"
+ 
+@@ -212,6 +214,33 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 		goto error;
+ 	}
+ 
++#if defined(PONG)
++	/* iOSPort sound (work/sound_scope/PLAN.md): with the boot argument pong_audio_hal=1, init's board HAL view (the empty
++	 * /pong/audio-hal18 on the read-only OS volume, bound over /System/Library/Audio/Plug-Ins/HAL) comes from the Data volume
++	 * instead, so the audio server plug-in is installed over USB (fsput) without a new OS image. Only a directory owned by root
++	 * and not writable by group or others is taken; otherwise the empty view stays. */
++	{
++		static const char board_hal[] = "/pong/audio-hal18", data_hal[] = "/private/var/pong/audio-hal18";
++		uint32_t on = 0;
++		vnode_t alt = NULLVP;
++
++		if (strcmp(data, board_hal) == 0 && PE_parse_boot_argn("pong_audio_hal", &on, sizeof(on)) && on == 1 &&
++		    vnode_lookup(data_hal, 0, &alt, ctx) == 0) {
++			struct vnode_attr va;
++
++			VATTR_INIT(&va);
++			VATTR_WANTED(&va, va_uid);
++			VATTR_WANTED(&va, va_mode);
++			if (vnode_isdir(alt) && vnode_getattr(alt, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_uid) &&
++			    VATTR_IS_SUPPORTED(&va, va_mode) && va.va_uid == 0 && !(va.va_mode & 022)) {
++				strlcpy(data, data_hal, sizeof(data));
++			}
++			printf("PONG audio HAL view: %s\n", data);
++			vnode_put(alt);
++		}
++	}
++#endif
++
+ 	error = vnode_lookup(data, 0, &lowerrootvp, ctx);
+ 	if (error) {
+ 		BINDFSERROR("lookup of %s failed error: %d\n", data, error);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 88a51c4ae394cc0c2adb1b205fd767c51259ca9e..40be90920a40cb007fbfa9cf03d74ec3b8035a53 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -72,6 +72,10 @@
+  */
+ 
+ #include <sys/param.h>
++#if defined(ARM64_BOARD_CONFIG_PONG)
++#include <pexpert/arm64/board_config.h>
++#endif
++extern void pong_init_note(const char *);
+ #include <sys/systm.h>
+ #include <sys/syslimits.h> /* For MAXLONGPATHLEN */
+ #include <sys/namei.h>
+@@ -1136,6 +1140,38 @@ out:
+ 	return error;
+ }
+ 
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++/* The 22H374 APFS upgrade gate calls this board adapter instead of
++ * vfs_flags at that single call site. The mount itself retains ROOTFS;
++ * every remaining APFS/VFS write-upgrade check still runs unchanged. */
++uint64_t
++native_pong_apfs_upgrade_flags(mount_t mp)
++{
++	uint64_t flags = vfs_flags(mp);
++#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
++	int rootful = 0;
++	PE_parse_boot_argn("pong_rootful", &rootful, sizeof(rootful));
++	if (rootful != 1 || !(flags & MNT_ROOTFS) || !rootvnode ||
++	    vnode_mount(rootvnode) != mp || kauth_cred_getuid(kauth_cred_get()) != 0 ||
++	    strcmp(vfs_statfs(mp)->f_fstypename, "apfs")) return flags;
++	extern volatile int native_owner_cache_status, native_owner_cache_authorized, native_owner_cache_root_recheck;
++	extern volatile uintptr_t native_owner_cache_current_root;
++	extern volatile dev_t native_owner_cache_bound_root_device;
++	vnode_t devvp = vfs_devvp(mp);
++	if (!devvp) return flags;
++	dev_t device = vnode_specrdev(devvp);
++	vnode_put(devvp);
++	if (device == NODEV || device != native_owner_cache_bound_root_device ||
++	    native_owner_cache_status != 0 || !native_owner_cache_authorized ||
++	    !native_owner_cache_root_recheck || native_owner_cache_current_root != (uintptr_t)rootvnode) return flags;
++	printf("PONG rootful: authorized OS-only APFS write upgrade dev=%x\n", device);
++	return flags & ~MNT_ROOTFS;
++#else
++	return flags;
++#endif
++}
++#endif
++
+ /*
+  * common mount implementation (final stage of mounting)
+  *
+@@ -4937,9 +4973,60 @@ fg_vn_data_free(void *fgvndata)
+  *
+  * XXX Need to implement uid, gid
+  */
++#if defined(PONG)
++static TUNABLE_WRITEABLE(int, pong_open_trace, "pong_open_trace", 0);
++#endif
++
++static int
++open1_internal(vfs_context_t ctx, struct nameidata *ndp, int uflags,
++    struct vnode_attr *vap, fp_initfn_t fp_init, void *initarg, int32_t *retval, int authfd);
++
+ int
+ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+     struct vnode_attr *vap, fp_initfn_t fp_init, void *initarg, int32_t *retval, int authfd)
++{
++#if defined(PONG)
++	char pong_open_path[256];
++	pong_open_path[0] = '\0';
++	proc_t p = vfs_context_proc(ctx);
++	bool pong_open_match = false;
++	if (pong_open_trace == 1 && p && (proc_getpid(p) == 1 || (p->p_comm && strcmp(p->p_comm, "launchd.ios") == 0))) {
++		pong_open_match = true;
++	} else if (pong_open_trace >= 2 && p && ((proc_getpid(p) == 1 && p->p_comm && strcmp(p->p_comm, "init") != 0) || (p->p_comm && strcmp(p->p_comm, "launchd.ios") == 0))) {
++		pong_open_match = true;
++	}
++	if (pong_open_match) {
++		size_t copied = 0;
++		if (UIO_SEG_IS_USER_SPACE(ndp->ni_segflg)) {
++			(void)copyinstr(ndp->ni_dirp, pong_open_path, sizeof(pong_open_path), &copied);
++		} else if (ndp->ni_dirp) {
++			copystr(CAST_DOWN(void *, ndp->ni_dirp), pong_open_path, sizeof(pong_open_path), &copied);
++		}
++		pong_open_path[sizeof(pong_open_path) - 1] = '\0';
++	}
++#endif
++
++	int error = open1_internal(ctx, ndp, uflags, vap, fp_init, initarg, retval, authfd);
++
++#if defined(PONG)
++	if (pong_open_trace && pong_open_path[0] != '\0') {
++		extern uint64_t mach_absolute_time(void);
++		extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++		uint64_t ms = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++		printf("[PONG_OPEN] +%llums [%d(%s)] path='%s' flags=0x%x -> %s=%d\n",
++		    ms / 1000000ULL,
++		    proc_getpid(p), p->p_comm ? p->p_comm : "unknown", pong_open_path, uflags,
++		    error ? "error" : "fd", error ? error : (retval ? *retval : -1));
++	}
++#endif
++
++	return error;
++}
++
++static int
++open1_internal(vfs_context_t ctx, struct nameidata *ndp, int uflags,
++    struct vnode_attr *vap, fp_initfn_t fp_init, void *initarg, int32_t *retval, int authfd)
+ {
+ 	proc_t p = vfs_context_proc(ctx);
+ 	kauth_cred_t p_cred = current_cached_proc_cred(PROC_NULL);
+@@ -4973,6 +5060,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+ 	if ((error = falloc_withinit(p, p_cred, ctx, &fp, &indx, fp_init, initarg)) != 0) {
+ 		return error;
+ 	}
++
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("open file descriptor allocation returned");
++#endif
+ 	if (flags & O_CLOEXEC) {
+ 		fp->fp_flags |= FP_CLOEXEC;
+ 	}
+@@ -4999,6 +5090,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+ 		}
+ 	}
+ 
++
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("open vnode authorization begin");
++#endif
+ 	if ((error = vn_open_auth(ndp, &flags, vap, authvp))) {
+ 		if (authvp != NULLVP) {
+ 			vnode_put(authvp);
+@@ -5020,6 +5115,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+ 		vnode_put(authvp);
+ 	}
+ 
++
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("open vnode authorization returned");
++#endif
+ 	uu->uu_dupfd = 0;
+ 	vp = ndp->ni_vp;
+ 
+@@ -5436,7 +5535,15 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+ 	int cmode;
+ 	int error;
+ 
++
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("open state allocation begin");
++#endif
+ 	__open_data = kalloc_type(typeof(*__open_data), Z_WAITOK);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("open state allocation returned");
++#endif
++
+ 	vap = &__open_data->va;
+ 	ndp = &__open_data->nd;
+ 
+@@ -5470,7 +5577,14 @@ out:
+ int
+ open(proc_t p, struct open_args *uap, int32_t *retval)
+ {
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("open handler entered");
++#endif
+ 	__pthread_testcancel(1);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("open cancellation check returned");
++#endif
++
+ 	return open_nocancel(p, (struct open_nocancel_args *)uap, retval);
+ }
+ 
+@@ -10665,6 +10779,18 @@ mkdir_extended(proc_t p, struct mkdir_extended_args *uap, __unused int32_t *retv
+ 	return ciferror;
+ }
+ 
++/* SM-T970 (z89): mkdir of a kernel path for the USB `fsmkdir` command (bsd/dev/pong_wifi_tools.c) */
++int pong_kernel_mkdir(const char *path, int mode);
++int
++pong_kernel_mkdir(const char *path, int mode)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++
+ int
+ mkdir(proc_t p, struct mkdir_args *uap, __unused int32_t *retval)
+ {
