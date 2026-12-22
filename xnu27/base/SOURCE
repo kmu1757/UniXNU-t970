@@ -1,0 +1,126 @@
+The kernel patches in this directory come from the UniXNU project and are under LICENSE (BSD-2-Clause-Patent).
+They apply in name order to Apple xnu-12377.121.6 (ac9718fb1af618d5ce8678d0dc6e8a58f252216f).
+
+UniXNU                 https://github.com/UniXNU/UniXNU                484b8a6c688ff05271750ee98a81ebfb4a422453
+UniXNU-sm8550-common   https://github.com/UniXNU/UniXNU-sm8550-common  507be685956d29a7e0f256f44547b732618c5375
+
+They are copies, not a reference, because an upstream repository this port used before disappeared and stopped CI.
+Order: the arm64e architecture series (90), the SM8550 series (2), the ipados-27.0.1-24A446 series (6).
+The two SM8550 patches are here for context: zzz-boot-progress.patch does not apply without them.
+The number in front of each name is ours. It fixes the order, and it keeps build-xnu-ipados18.sh from skipping
+patches it knows by name, so all 98 are applied.
+
+Left out of the ipados-27.0.1 series, the last two entries of it:
+  owner-compat-inject.patch
+  ios-auth-compat-addon-mount.patch
+  They load a library into the Apple ID, iCloud and push daemons (akd, accountsd, apsd, ...) and are on by default.
+  That is outside what this port does. No other patch in the list depends on them.
+
+Changed here, one patch:
+  fileset-unmapped-call.patch
+  __builtin_ptrauth_strip is used only under __has_feature(ptrauth_calls); an arm64 build without pointer
+  authentication cannot compile it. Otherwise the text of every patch is the published one (line ends LF).
+
+Tree ids after all 98 patches (git write-tree):
+  as published             6a63eab7cd3d49b979302e9b3ea8057a054f12c1
+  with the change above    48192b329466ba4a862ba5c936398bd2f279bba3
+
+name	repository	path in that repository
+000-bcm2837-machine-config.patch	UniXNU	patches/xnu-12377/bcm2837-machine-config.patch
+001-local-availability.patch	UniXNU	patches/xnu-12377/local-availability.patch
+002-cxx-flag-dependencies.patch	UniXNU	patches/xnu-12377/cxx-flag-dependencies.patch
+003-external-archive-dependencies.patch	UniXNU	patches/xnu-12377/external-archive-dependencies.patch
+004-public-entitlements-header.patch	UniXNU	patches/xnu-12377/public-entitlements-header.patch
+005-apple-only-cpu-tunables.patch	UniXNU	patches/xnu-12377/apple-only-cpu-tunables.patch
+006-non-apple-cache-monitor.patch	UniXNU	patches/xnu-12377/non-apple-cache-monitor.patch
+007-native-4k-bootstrap-capacity.patch	UniXNU	patches/xnu-12377/native-4k-bootstrap-capacity.patch
+008-native-dt-panic-region.patch	UniXNU	patches/xnu-12377/native-dt-panic-region.patch
+009-armvirt-platform-personality.patch	UniXNU	patches/xnu-12377/armvirt-platform-personality.patch
+010-native-aes-personality.patch	UniXNU	patches/xnu-12377/native-aes-personality.patch
+011-null-root-media.patch	UniXNU	patches/xnu-12377/null-root-media.patch
+012-zzx-pmap-sync-64bit-pa.patch	UniXNU	patches/xnu-12377/zzx-pmap-sync-64bit-pa.patch
+013-native-quiet-managed-page-report.patch	UniXNU	patches/xnu-12377/native-quiet-managed-page-report.patch
+014-native-priv-work-interval.patch	UniXNU	patches/xnu-12377/native-priv-work-interval.patch
+015-native-work-interval-instance.patch	UniXNU	patches/xnu-12377/native-work-interval-instance.patch
+016-native-work-interval-soft-fail.patch	UniXNU	patches/xnu-12377/native-work-interval-soft-fail.patch
+017-kernel-sdk-root.patch	UniXNU	patches/xnu-12377/kernel-sdk-root.patch
+018-source-machine-layer.patch	UniXNU	patches/xnu-12377/source-machine-layer.patch
+019-native-pac-keys.patch	UniXNU	patches/xnu-12377/native-pac-keys.patch
+020-native-pac-arm64-user-jop.patch	UniXNU	patches/xnu-12377/native-pac-arm64-user-jop.patch
+021-native-at-par-sync.patch	UniXNU	patches/xnu-12377/native-at-par-sync.patch
+022-public-entitlements-v2-header.patch	UniXNU	patches/xnu-12377/public-entitlements-v2-header.patch
+023-no-apple-cpu-counters.patch	UniXNU	patches/xnu-12377/no-apple-cpu-counters.patch
+024-apple-only-core-type.patch	UniXNU	patches/xnu-12377/apple-only-core-type.patch
+025-public-pmap-sart.patch	UniXNU	patches/xnu-12377/public-pmap-sart.patch
+026-public-pmap-without-monitor.patch	UniXNU	patches/xnu-12377/public-pmap-without-monitor.patch
+027-optional-kernel-support-archive.patch	UniXNU	patches/xnu-12377/optional-kernel-support-archive.patch
+028-public-missing-definitions.patch	UniXNU	patches/xnu-12377/public-missing-definitions.patch
+029-source-corecrypto14-bootstrap.patch	UniXNU	patches/xnu-12377/source-corecrypto14-bootstrap.patch
+030-source-pthread-bootstrap.patch	UniXNU	patches/xnu-12377/source-pthread-bootstrap.patch
+031-native-arm-pan.patch	UniXNU	patches/xnu-12377/native-arm-pan.patch
+032-mockfs-intermediate-lookup.patch	UniXNU	patches/xnu-12377/mockfs-intermediate-lookup.patch
+033-mockfs-memory-device-width.patch	UniXNU	patches/xnu-12377/mockfs-memory-device-width.patch
+034-mockfs-statfs.patch	UniXNU	patches/xnu-12377/mockfs-statfs.patch
+035-mockfs-test-file.patch	UniXNU	patches/xnu-12377/mockfs-test-file.patch
+036-mockfs-typed-allocation.patch	UniXNU	patches/xnu-12377/mockfs-typed-allocation.patch
+037-native-lookup-trace.patch	UniXNU	patches/xnu-12377/native-lookup-trace.patch
+038-native-union-getattrlistbulk.patch	UniXNU	patches/xnu-12377/native-union-getattrlistbulk.patch
+039-native-union-lower-directory.patch	UniXNU	patches/xnu-12377/native-union-lower-directory.patch
+040-native-union-statfs-fsid.patch	UniXNU	patches/xnu-12377/native-union-statfs-fsid.patch
+041-native-work-interval-trace.patch	UniXNU	patches/xnu-12377/native-work-interval-trace.patch
+042-offline-component-load-probes.patch	UniXNU	patches/xnu-12377/offline-component-load-probes.patch
+043-offline-legacy-start.patch	UniXNU	patches/xnu-12377/offline-legacy-start.patch
+044-offline-native-gpu-broker.patch	UniXNU	patches/xnu-12377/offline-native-gpu-broker.patch
+045-offline-owner-boot-manifest.patch	UniXNU	patches/xnu-12377/offline-owner-boot-manifest.patch
+046-offline-owner-cache-carrier.patch	UniXNU	patches/xnu-12377/offline-owner-cache-carrier.patch
+047-offline-owner-root-binding-audit.patch	UniXNU	patches/xnu-12377/offline-owner-root-binding-audit.patch
+048-offline-owner-root-crypto-probe.patch	UniXNU	patches/xnu-12377/offline-owner-root-crypto-probe.patch
+049-offline-owner-z-air-init.patch	UniXNU	patches/xnu-12377/offline-owner-z-air-init.patch
+050-zzw-native-adreno-sandbox-grant.patch	UniXNU	patches/xnu-12377/zzw-native-adreno-sandbox-grant.patch
+051-zzwb-native-sandbox-grant-set-properties.patch	UniXNU	patches/xnu-12377/zzwb-native-sandbox-grant-set-properties.patch
+052-zzyc-owner-skip-launch-constraints.patch	UniXNU	patches/xnu-12377/zzyc-owner-skip-launch-constraints.patch
+053-native-4k-user-abi.patch	UniXNU	patches/xnu-12377/native-4k-user-abi.patch
+054-native-4k-signature-hash-cache.patch	UniXNU	patches/xnu-12377/native-4k-signature-hash-cache.patch
+055-native-4k-shared-region-slide.patch	UniXNU	patches/xnu-12377/native-4k-shared-region-slide.patch
+056-native-text-fixup.patch	UniXNU	patches/xnu-12377/native-text-fixup.patch
+057-non-apple-iommu-bootstrap.patch	UniXNU	patches/xnu-12377/non-apple-iommu-bootstrap.patch
+058-offline-owner-systemos-mount.patch	UniXNU	patches/xnu-12377/offline-owner-systemos-mount.patch
+059-zzy-native-gpu-addon-mount.patch	UniXNU	patches/xnu-12377/zzy-native-gpu-addon-mount.patch
+060-zzy-staged-system-apps.patch	UniXNU	patches/xnu-12377/zzy-staged-system-apps.patch
+061-zzyb-native-cryptex-os-view.patch	UniXNU	patches/xnu-12377/zzyb-native-cryptex-os-view.patch
+062-arm64e-threaded-starts.patch	UniXNU	patches/xnu-12377/arm64e-threaded-starts.patch
+063-native-security-init.patch	UniXNU	patches/xnu-12377/native-security-init.patch
+064-trustcache-runtime-layout.patch	UniXNU	patches/xnu-12377/trustcache-runtime-layout.patch
+065-fileset-unmapped-call.patch	UniXNU	patches/xnu-12377/fileset-unmapped-call.patch
+066-native-4k-block-split.patch	UniXNU	patches/xnu-12377/native-4k-block-split.patch
+067-native-rodata-segment.patch	UniXNU	patches/xnu-12377/native-rodata-segment.patch
+068-native-modload-lock-order.patch	UniXNU	patches/xnu-12377/native-modload-lock-order.patch
+069-native-union-readdir-eof.patch	UniXNU	patches/xnu-12377/native-union-readdir-eof.patch
+070-arm64-ccidx-cache-info.patch	UniXNU	patches/xnu-12377/arm64-ccidx-cache-info.patch
+071-arm64-pmap-remove-batch.patch	UniXNU	patches/xnu-12377/arm64-pmap-remove-batch.patch
+072-arm64e-workloop-active-eventsource.patch	UniXNU	patches/xnu-12377/arm64e-workloop-active-eventsource.patch
+073-arm64-hotpath-cache-idle.patch	UniXNU	patches/xnu-12377/arm64-hotpath-cache-idle.patch
+074-arm64-memorystatus-idle-warn.patch	UniXNU	patches/xnu-12377/arm64-memorystatus-idle-warn.patch
+075-arm64-ui-critical-tg-ageout.patch	UniXNU	patches/xnu-12377/arm64-ui-critical-tg-ageout.patch
+076-arm64-bcm2837-16k-option.patch	UniXNU	patches/xnu-12377/arm64-bcm2837-16k-option.patch
+077-bindfs-stable-fsid-uuid-and-ls-store-persist.patch	UniXNU	patches/xnu-12377/bindfs-stable-fsid-uuid-and-ls-store-persist.patch
+078-native-wifi-association-event.patch	UniXNU	patches/xnu-12377/native-wifi-association-event.patch
+079-native-non-cprotect-compat.patch	UniXNU	patches/xnu-12377/native-non-cprotect-compat.patch
+080-native-ktrace-bg-policy.patch	UniXNU	patches/xnu-12377/native-ktrace-bg-policy.patch
+081-arm64-connectivity-tg-isolation.patch	UniXNU	patches/xnu-12377/arm64-connectivity-tg-isolation.patch
+082-arm64-user-ssbs-default.patch	UniXNU	patches/xnu-12377/arm64-user-ssbs-default.patch
+083-arm64-commpage-crypto-from-isar0.patch	UniXNU	patches/xnu-12377/arm64-commpage-crypto-from-isar0.patch
+084-necp-signing-id-without-appid.patch	UniXNU	patches/xnu-12377/necp-signing-id-without-appid.patch
+085-iokit-platform-serial-string.patch	UniXNU	patches/xnu-12377/iokit-platform-serial-string.patch
+086-shutdown-initproc-fault-and-proc-rele-guard.patch	UniXNU	patches/xnu-12377/shutdown-initproc-fault-and-proc-rele-guard.patch
+087-arm-save-panic-info-null-guard.patch	UniXNU	patches/xnu-12377/arm-save-panic-info-null-guard.patch
+088-pe-nested-panic-null-info.patch	UniXNU	patches/xnu-12377/pe-nested-panic-null-info.patch
+089-arm64-aff2-mpidr-and-16cpus.patch	UniXNU	patches/xnu-12377/arm64-aff2-mpidr-and-16cpus.patch
+090-sheng-platform-power.patch	UniXNU-sm8550-common	patches/xnu-12377/sheng-platform-power.patch
+091-native-smp-secondary.patch	UniXNU-sm8550-common	patches/xnu-12377/native-smp-secondary.patch
+092-zzz-boot-progress.patch	UniXNU	patches/xnu-12377/zzz-boot-progress.patch
+093-darwin26-syscalls.patch	UniXNU	patches/xnu-12377/darwin26-syscalls.patch
+094-darwin26-kpi.patch	UniXNU	patches/xnu-12377/darwin26-kpi.patch
+095-darwin26-launch-constraint-kpi.patch	UniXNU	patches/xnu-12377/darwin26-launch-constraint-kpi.patch
+096-darwin26-shared-region.patch	UniXNU	patches/xnu-12377/darwin26-shared-region.patch
+097-vm-apple-protect-decrypt-err.patch	UniXNU	profiles/os/ipados-27.0.1-24A446/patches/xnu-12377/vm-apple-protect-decrypt-err.patch

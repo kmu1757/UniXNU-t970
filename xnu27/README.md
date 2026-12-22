@@ -1,0 +1,25 @@
+# xnu-12377 kernel for the SM-T970
+
+A new kernel, Apple xnu-12377.121.6 for arm64 without pointer authentication, meant for iPadOS 27.3.1. The first
+goal is only that it compiles in CI and that the 14 arm64 kexts of the 18.7.10 kernelcache link to it. Nothing here
+has booted. The 18.7 build on `main` does not use this directory.
+
+| path | what |
+|---|---|
+| `base/` | 98 UniXNU patches, applied in name order. `SOURCE` says where each comes from and what was left out |
+| `patches/<group>.patch` | our changes to existing files, one patch per group, on top of all of `base/` |
+| `files/` | our new files, whole, at their XNU path |
+| `groups.toml` | which group owns which file, and which groups each stage needs |
+| `configs/<stage>_defconfig` | build switches of a stage |
+| `STAGE` | the stage CI builds: `base`, `tree` or `full` |
+| `pins.toml` | source tags and commits |
+| `scripts/` | replacements for shared build scripts, only where 12377 needs a difference |
+
+    python xnu27/check.py                       # structure, markers, NUL, CR
+    python xnu27/check.py --xnu <xnu checkout>  # also: everything applies without fuzz
+    python xnu27/export.py                      # work tree status per group
+    python xnu27/export.py 220-vm               # write one group from the work tree
+    python xnu27/build.py --work <dir>          # macOS only; --prepare-only works anywhere with symlinks
+
+Edit in the merge work tree (see `export.py --help`), not in `patches/`. One person per group; do not commit in the
+work tree.

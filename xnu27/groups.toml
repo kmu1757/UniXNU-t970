@@ -1,0 +1,293 @@
+# Who owns which file of the port. export.py, build.py and check.py read this; a path sits in one group only.
+# existing: files of base27 the group changes -> patches/<group>.patch. new: files kept whole in files/<path>.
+# keep_base: files the 18.7 patches changed and this port leaves as base27 has them.
+
+[expect]
+base = 98
+existing = 92
+new = 83
+keep_base = 3
+
+# Groups each STAGE applies on top of base/. full is tree plus the driver archives (configs/).
+[stages]
+base = ["200-machine"]
+tree = ["*"]
+full = ["*"]
+
+# Files of the 18.7 tree that are not carried at all.
+[not_carried]
+"bsd/dev/pong_goodix.c" = "touch controller of another phone"
+"bsd/dev/pong_wifi_survey.c" = "one-off probe, not needed any more"
+
+[group."200-machine"]
+task = "T1"
+what = "machine description, PONG config, start.s, kext index reader"
+existing = [
+    "EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h",
+    "makedefs/MakeInc.def",
+    "makedefs/MakeInc.kernel",
+    "osfmk/arm64/proc_reg.h",
+    "osfmk/arm64/start.s",
+    "osfmk/conf/files.arm64",
+    "osfmk/kern/kalloc.c",
+    "pexpert/pexpert/arm64/Makefile",
+    "pexpert/pexpert/arm64/board_config.h",
+]
+new = [
+    "config/MASTER.arm64.pong",
+    "osfmk/arm64/psci_smp.c",
+    "osfmk/arm64/psci_smp.h",
+    "pexpert/pexpert/arm64/PONG.h",
+]
+keep_base = [
+    "makedefs/MakeInc.rule",
+    "osfmk/arm64/caches_asm.s",
+    "pexpert/pexpert/arm64/apple_arm64_cpu.h",
+]
+
+[group."210-arm64"]
+task = "T2"
+what = "arm64 start, pmap, traps, consoles"
+existing = [
+    "osfmk/arm/arm_init.c",
+    "osfmk/arm/pmap.h",
+    "osfmk/arm/pmap/pmap.c",
+    "osfmk/arm/pmap/pmap.h",
+    "osfmk/arm/pmap/pmap_data.c",
+    "osfmk/arm/pmap/pmap_data.h",
+    "osfmk/arm/pmap/pmap_misc.c",
+    "osfmk/arm/pmap/pmap_ppl_interface.c",
+    "osfmk/arm64/arm_vm_init.c",
+    "osfmk/arm64/copyio.c",
+    "osfmk/arm64/cpu.c",
+    "osfmk/arm64/machine_routines.c",
+    "osfmk/arm64/sleh.c",
+    "osfmk/console/serial_console.c",
+    "osfmk/console/video_console.c",
+    "pexpert/arm/pe_init.c",
+]
+new = [
+    "osfmk/arm64/pong_ramoops_console.h",
+    "osfmk/arm64/pong_ui_exception.c",
+]
+keep_base = []
+
+[group."220-vm"]
+task = "T3"
+what = "VM, shared region slide, zones"
+existing = [
+    "bsd/vm/vm_unix.c",
+    "osfmk/kern/zalloc.c",
+    "osfmk/kern/zalloc_internal.h",
+    "osfmk/vm/vm_compressor.c",
+    "osfmk/vm/vm_fault.c",
+    "osfmk/vm/vm_page.h",
+    "osfmk/vm/vm_resident.c",
+    "osfmk/vm/vm_shared_region.c",
+    "osfmk/vm/vm_shared_region.h",
+    "osfmk/vm/vm_shared_region_internal.h",
+]
+new = []
+keep_base = []
+
+[group."230-sched"]
+task = "T4"
+what = "scheduler, IPC, work intervals"
+existing = [
+    "bsd/kern/sys_work_interval.c",
+    "osfmk/ipc/ipc_kmsg.c",
+    "osfmk/ipc/mach_port.c",
+    "osfmk/kern/ast.c",
+    "osfmk/kern/exception.c",
+    "osfmk/kern/kpc.h",
+    "osfmk/kern/printf.c",
+    "osfmk/kern/processor.c",
+    "osfmk/kern/recount.c",
+    "osfmk/kern/sched_clutch.c",
+    "osfmk/kern/startup.c",
+    "osfmk/kern/work_interval.c",
+    "osfmk/kperf/kperf.h",
+    "osfmk/prng/prng_random.c",
+]
+new = []
+keep_base = []
+
+[group."240-exec"]
+task = "T5"
+what = "exec, exit, Mach-O loader, UFS volume mounts"
+existing = [
+    "bsd/kern/kern_exec.c",
+    "bsd/kern/kern_exit.c",
+    "bsd/kern/mach_loader.c",
+]
+new = [
+    "bsd/kern/pong_userland.c",
+]
+keep_base = []
+
+[group."245-signing"]
+task = "T6"
+what = "code signing and MAC table"
+existing = [
+    "bsd/kern/kern_cs.c",
+    "bsd/kern/ubc_subr.c",
+]
+new = [
+    "bsd/kern/kern_minimac.c",
+    "libkern/amfi/miniamfi.c",
+    "libkern/amfi/miniamfi_entitlements.cpp",
+]
+keep_base = []
+
+[group."250-bsd"]
+task = "T7"
+what = "BSD system calls, sysctls, bindfs, pthread"
+existing = [
+    "bsd/dev/arm/km.c",
+    "bsd/dev/arm/systemcalls.c",
+    "bsd/kern/kern_descrip.c",
+    "bsd/kern/kern_ktrace.c",
+    "bsd/kern/kern_mib.c",
+    "bsd/kern/kern_mman.c",
+    "bsd/kern/kern_persona.c",
+    "bsd/kern/kern_proc.c",
+    "bsd/kern/kern_shutdown.c",
+    "bsd/kern/kern_sig.c",
+    "bsd/kern/qsort.c",
+    "bsd/kern/sys_generic.c",
+    "bsd/miscfs/bindfs/bind_vfsops.c",
+    "bsd/miscfs/bindfs/bindfs.h",
+    "bsd/vfs/vfs_syscalls.c",
+]
+new = [
+    "bsd/pthread/pthread_kext.c",
+]
+keep_base = []
+
+[group."260-iokit"]
+task = "T8"
+what = "IOKit changes and the Mini*/Pong*/T970* services"
+existing = [
+    "iokit/IOKit/pwr_mgt/IOPMPowerSource.h",
+    "iokit/Kernel/IOCPU.cpp",
+    "iokit/Kernel/IOPMPowerSource.cpp",
+    "iokit/Kernel/IOPMrootDomain.cpp",
+    "iokit/Kernel/IOService.cpp",
+    "iokit/Kernel/IOStartIOKit.cpp",
+    "iokit/Kernel/IOUserClient.cpp",
+    "iokit/KernelConfigTables.cpp",
+    "iokit/bsddev/IOKitBSDInit.cpp",
+]
+new = [
+    "iokit/Kernel/MiniAppleKeyStore.cpp",
+    "iokit/Kernel/MiniDrivers.h",
+    "iokit/Kernel/MiniIOMobileFramebuffer.cpp",
+    "iokit/Kernel/MiniIOSurface.cpp",
+    "iokit/Kernel/MiniIOSurface.h",
+    "iokit/Kernel/PongBacklightT970.cpp",
+    "iokit/Kernel/PongBareAccel.cpp",
+    "iokit/Kernel/PongUsbMuxService.cpp",
+    "iokit/Kernel/T970Audio.cpp",
+    "iokit/Kernel/T970AudioService.cpp",
+    "iokit/Kernel/T970IOAudio2.cpp",
+]
+keep_base = []
+
+[group."270-crypto"]
+task = "T7"
+what = "corecrypto shims"
+existing = [
+    "libkern/crypto/corecrypto_aes.c",
+    "libkern/crypto/corecrypto_aesxts.c",
+    "libkern/crypto/corecrypto_chacha20poly1305.c",
+    "libkern/crypto/corecrypto_des.c",
+    "libkern/crypto/corecrypto_md5.c",
+    "libkern/crypto/corecrypto_rand.c",
+    "libkern/crypto/corecrypto_rsa.c",
+    "libkern/crypto/corecrypto_sha1.c",
+    "libkern/crypto/corecrypto_sha2.c",
+]
+new = []
+keep_base = []
+
+[group."280-drivers"]
+task = "T9"
+what = "T970 drivers (new files only, so there is no patch file)"
+existing = []
+new = [
+    "bsd/dev/adreno/A650Gmu.c",
+    "bsd/dev/adreno/A650Gmu.h",
+    "bsd/dev/adreno/AdrenoFirmware.h",
+    "bsd/dev/adreno/AdrenoHfi.c",
+    "bsd/dev/adreno/AdrenoHfi.h",
+    "bsd/dev/adreno/AdrenoHfiStartup.c",
+    "bsd/dev/adreno/AdrenoHfiStartup.h",
+    "bsd/dev/adreno/AdrenoHfiVotes.c",
+    "bsd/dev/adreno/AdrenoHfiVotes.h",
+    "bsd/dev/adreno/LICENSE.AdrenoFirmware",
+    "bsd/dev/pong_adsp.c",
+    "bsd/dev/pong_backlight_t970.c",
+    "bsd/dev/pong_boot_write.c",
+    "bsd/dev/pong_bt.c",
+    "bsd/dev/pong_buttons.c",
+    "bsd/dev/pong_camera.c",
+    "bsd/dev/pong_cpu_perf.c",
+    "bsd/dev/pong_fastrpc.c",
+    "bsd/dev/pong_fts.c",
+    "bsd/dev/pong_gps.c",
+    "bsd/dev/pong_gpu_gmu.c",
+    "bsd/dev/pong_gpu_probe.c",
+    "bsd/dev/pong_hangwatch.c",
+    "bsd/dev/pong_haptic.c",
+    "bsd/dev/pong_input.c",
+    "bsd/dev/pong_pogo.c",
+    "bsd/dev/pong_slpi.c",
+    "bsd/dev/pong_spen.c",
+    "bsd/dev/pong_ssc.c",
+    "bsd/dev/pong_usb_ctl.c",
+    "bsd/dev/pong_usbhost.c",
+    "bsd/dev/pong_usbmux.c",
+    "bsd/dev/pong_usbnet.c",
+    "bsd/dev/pong_wifi_link.c",
+    "bsd/dev/pong_wifi_stack.c",
+    "bsd/dev/pong_wifi_tools.c",
+    "bsd/dev/qbt_transport.c",
+    "bsd/dev/qbt_transport.c.license",
+    "bsd/dev/qbt_transport.h",
+    "bsd/dev/qcom/QcomGlink.c",
+    "bsd/dev/qcom/QcomGlink.h",
+    "bsd/dev/qcom/QcomMdt.c",
+    "bsd/dev/qcom/QcomMdt.h",
+    "bsd/dev/qcom/QcomQmp.c",
+    "bsd/dev/qcom/QcomQmp.h",
+    "bsd/dev/qcom/QcomRpmh.c",
+    "bsd/dev/qcom/QcomRpmh.h",
+    "bsd/dev/qcom/QcomScm.h",
+    "bsd/dev/qcom/QcomSmem.c",
+    "bsd/dev/qcom/QcomSmem.h",
+    "bsd/dev/qcom/QcomSmp2p.c",
+    "bsd/dev/qcom/QcomSmp2p.h",
+    "bsd/dev/qcom/ShengAdsp.h",
+    "bsd/dev/qcom/T970Apr.c",
+    "bsd/dev/qcom/T970Apr.h",
+    "bsd/dev/qcom/T970AudioAbi.h",
+    "bsd/dev/qcom/T970Ssc.c",
+    "bsd/dev/qcom/T970Ssc.h",
+    "bsd/sys/pong_cpu_perf.h",
+    "bsd/sys/pong_input.h",
+    "bsd/sys/pong_usb_ctl.h",
+]
+keep_base = []
+
+[group."290-wiring"]
+task = "T8"
+what = "conf/files lists and bsd_init calls that hook the new files in"
+existing = [
+    "bsd/conf/files",
+    "bsd/kern/bsd_init.c",
+    "iokit/conf/files",
+    "libkern/conf/files",
+    "osfmk/conf/files",
+]
+new = []
+keep_base = []
