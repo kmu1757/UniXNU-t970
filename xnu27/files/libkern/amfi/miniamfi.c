@@ -10,8 +10,10 @@
  * its program lists (miniamfi_entitlements.cpp), and a program without a
  * signature holds none.
  *
- * The CoreEntitlements part of the table is left empty; only the PPL build of
- * the pmap reaches into it.
+ * Left empty, and tested or never called by a kernel without PPL: the
+ * CoreEntitlements table, OSEntitlements_query and the has_mte_* questions
+ * (this CPU has no memory tagging). Every member that the TrustCache and
+ * OSEntitlements version numbers promise is filled in.
  */
 
 #include <kern/startup.h>
@@ -68,6 +70,14 @@ mini_query_context_to_object(__unused CEQueryContext_t ctx)
 }
 
 /* OSEntitlements */
+
+/* Interface version 2: the one call that replaces the two below. ce_ctx is NULL without a code signing monitor. */
+static kern_return_t
+mini_adjustContext(__unused void *os_entitlements, __unused struct cs_blob *code_signing_blob,
+    __unused const CEContext_t *ce_ctx)
+{
+	return KERN_SUCCESS;
+}
 
 static kern_return_t
 mini_adjustContextWithMonitor(__unused void *os_entitlements, __unused const CEQueryContext_t ce_ctx,
@@ -188,6 +198,12 @@ mini_tc_queryGetConstraintCategory(__unused const TrustCacheQueryToken_t *queryT
 }
 
 static TCReturn_t
+mini_tc_queryGetUUID(__unused const TrustCacheQueryToken_t *queryToken, __unused uint8_t returnUUID[kUUIDSize])
+{
+	return buildTCRet(kTCComponentGetUUID, kTCReturnInvalidArguments, 0);
+}
+
+static TCReturn_t
 mini_tc_constructInvalid(__unused TrustCache_t *trustCache, __unused const uint8_t *moduleAddr, __unused size_t moduleSize)
 {
 	return buildTCRet(kTCComponentConstructInvalid, kTCReturnUnsupported, 0);
@@ -218,6 +234,10 @@ mini_tc_getUUID(__unused const TrustCache_t *trustCache, __unused uint8_t return
 	return buildTCRet(kTCComponentGetUUID, kTCReturnUnsupported, 0);
 }
 
+/* A header with a newer interface has members that this table does not fill: do not announce its version. */
+_Static_assert(TRUST_CACHE_INTERFACE_VERSION == 4 && OSENTITLEMENTS_INTERFACE_VERSION == 2,
+    "fill in the new members of the AMFI interface");
+
 static const amfi_t miniamfi = {
 	.OSEntitlements_invalidate = mini_OSEntitlements_invalidate,
 	.OSEntitlements_asdict = mini_OSEntitlements_asdict,
@@ -238,6 +258,7 @@ static const amfi_t miniamfi = {
 		.queryGetHashType = mini_tc_queryGetHashType,
 		.queryGetFlags = mini_tc_queryGetFlags,
 		.queryGetConstraintCategory = mini_tc_queryGetConstraintCategory,
+		.queryGetUUID = mini_tc_queryGetUUID,
 		.constructInvalid = mini_tc_constructInvalid,
 		.checkRuntimeForUUID = mini_tc_checkRuntimeForUUID,
 		.extractModule = mini_tc_extractModule,
@@ -247,6 +268,7 @@ static const amfi_t miniamfi = {
 
 	.OSEntitlements = {
 		.version = OSENTITLEMENTS_INTERFACE_VERSION,
+		.adjustContext = mini_adjustContext,
 		.adjustContextWithMonitor = mini_adjustContextWithMonitor,
 		.adjustContextWithoutMonitor = mini_adjustContextWithoutMonitor,
 		.queryEntitlementBoolean = mini_queryEntitlementBoolean,

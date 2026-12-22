@@ -194,6 +194,14 @@ miniamfi_policy_syscall(__unused struct proc *p, int call, user_addr_t arg)
 	return error;
 }
 
+/*
+ * The policy tables name only the hooks they answer. Between versions 87 and 93 nine reserved slots became
+ * hooks (cryptex grafts, rename swap, data protection class, remount flags, lookup postflight, I/O policy);
+ * all of them only refuse, notify or clamp, so a policy without them allows. A later version needs the same look.
+ */
+_Static_assert(MAC_POLICY_OPS_VERSION == 93 && sizeof(struct mac_policy_ops) == 335 * sizeof(void *),
+    "check the MAC hooks that are new in this version");
+
 static const struct mac_policy_ops miniamfi_ops = {
 	.mpo_vnode_check_signature = miniamfi_vnode_check_signature,
 	.mpo_policy_syscall = miniamfi_policy_syscall,
@@ -300,7 +308,7 @@ minisandbox_container_path(user_addr_t arg)
 		vm_map_deallocate(map);
 		return EINVAL;
 	}
-	if (kmem_alloc(kernel_map, &strings, strings_size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
+	if (kmem_alloc(kernel_map, &strings, strings_size, KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
 		vm_map_deallocate(map);
 		return ENOMEM;
 	}
