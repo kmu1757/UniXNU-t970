@@ -1,0 +1,460 @@
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d229a718208e0a52488092f5313e9264411..96046ab412b7b0137af979dd8e9cd314ec92750f 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -5168,6 +5168,14 @@ ipc_kmsg_send(
+ 	assert(IP_VALID(port));
+ 	ip_mq_lock(port);
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	extern int pong_msg_trace;
++	extern void pong_msg_trace_send(thread_t th, mach_msg_header_t *hdr, ipc_port_t port);
++	if (__improbable(pong_msg_trace)) {
++		pong_msg_trace_send(th, hdr, port);
++	}
++#endif
++
+ 	/*
+ 	 * If the destination has been guarded with a reply context, and the
+ 	 * sender is consuming a send-once right, then assume this is a reply
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+index 7ef6a220c25b8297bf6e710389ecd8ad36a6e675..dd75ea22845754ee6a0234422c1eae91528fb716 100644
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -2971,7 +2971,60 @@ mach_port_is_connection_for_service(
+ 	}
+ 
+ 	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++		/*
++		 * This development kernel does not load the private message-filter
++		 * provider. 22H374 libxpc accepts KERN_INVALID_CAPABILITY for ports
++		 * without that optional association, but rejects KERN_NOT_SUPPORTED
++		 * as a bogus check-in. Validate both receive rights before reporting
++		 * that the filtering capability is absent. Do not claim a label
++		 * match, synthesize a policy, or alter the registered-provider path.
++		 */
++		static int pong_xpc_checkin = -1;
++		if (pong_xpc_checkin < 0) {
++			int val = 0;
++			if (PE_parse_boot_argn("pong_xpc_checkin", &val, sizeof(val))) {
++				pong_xpc_checkin = val;
++			} else {
++				pong_xpc_checkin = 0;
++			}
++		}
++
++		ret = ipc_port_translate_receive(space, service_port_name, &service_port);
++		if (ret != KERN_SUCCESS) {
++			if (pong_xpc_checkin) {
++				printf("[PONG_XPC] checkin service port 0x%x invalid: %d\n", service_port_name, ret);
++			}
++			return ret;
++		}
++		ip_mq_unlock(service_port);
++
++		ret = ipc_port_translate_receive(space, connection_port_name, &connection_port);
++		if (ret != KERN_SUCCESS) {
++			if (pong_xpc_checkin) {
++				kern_return_t send_ret = ipc_port_translate_send(space, connection_port_name, &connection_port);
++				if (send_ret == KERN_SUCCESS) {
++					ip_mq_unlock(connection_port);
++					printf("[PONG_XPC] checkin conn 0x%x accepted via send-right (srv=0x%x)\n",
++					    connection_port_name, service_port_name);
++					*filter_policy_id = 0;
++					return KERN_INVALID_CAPABILITY;
++				}
++				printf("[PONG_XPC] checkin conn 0x%x invalid: recv=%d send=%d\n",
++				    connection_port_name, ret, send_ret);
++			}
++			return ret;
++		}
++		ip_mq_unlock(connection_port);
++		if (pong_xpc_checkin) {
++			printf("[PONG_XPC] checkin srv=0x%x conn=0x%x OK -> KERN_INVALID_CAPABILITY\n",
++			    service_port_name, connection_port_name);
++		}
++		*filter_policy_id = 0;
++		return KERN_INVALID_CAPABILITY;
++#else
+ 		return KERN_NOT_SUPPORTED;
++#endif
+ 	}
+ 
+ 	ret = ipc_port_translate_receive(space, service_port_name, &service_port);
+diff --git a/osfmk/kern/ast.c b/osfmk/kern/ast.c
+index 4bfc59a69f1f4b30b62c77d8f28f2fe5109f3cd1..16b6cf42bf12b3efeedecc152207589af85e9c89 100644
+--- a/osfmk/kern/ast.c
++++ b/osfmk/kern/ast.c
+@@ -367,8 +367,10 @@ handle_user_asts_interrupts_enabled(ast_t reasons, thread_t thread, task_t task)
+ #if CONFIG_CPU_COUNTERS
+ 		kpc_thread_ast_handler(thread);
+ #endif /* CONFIG_CPU_COUNTERS */
++#if KPERF
+ 		kperf_thread_ast_handler(thread);
+ 		thread->kperf_ast = 0;
++#endif
+ 	}
+ 
+ 	if (reasons & AST_RESET_PCS) {
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 29d7dbe745fa76dad1d6264244539adb534cebed..011a7927910146970dd401d49ecb6369a9d09502 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -101,6 +101,11 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
+ 
+ #include <sys/code_signing.h> /* for developer mode state */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++extern void pong_ui_exception(exception_type_t, mach_exception_data_t,
++    mach_msg_type_number_t, thread_t);
++#endif
+ 
+ bool panic_on_exception_triage = false;
+ 
+@@ -755,6 +760,10 @@ exception_triage_thread(
+ 
+ 	assert(exception != EXC_RPC_ALERT);
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	pong_ui_exception(exception, code, codeCnt, thread);
++#endif
++
+ 	/*
+ 	 * If this behavior has been requested by the the kernel
+ 	 * (due to the boot environment), we should panic if we
+@@ -879,6 +888,10 @@ maybe_unrecoverable_exception_triage(
+ 	int pid = proc_selfpid();
+ 	char *proc_name = proc_name_address(proc);
+ 	os_log_error(OS_LOG_DEFAULT, "%s: process %s[%d] hit an unrecoverable exception\n", __func__, proc_name, pid);
++	/* These traps exit before exception_triage_thread's ordinary capture. */
++#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
++	pong_ui_exception(exception, code, 2, current_thread());
++#endif
+ 
+ 	exception_info_t info = {
+ 		/*
+diff --git a/osfmk/kern/kpc.h b/osfmk/kern/kpc.h
+index ccdea68c03be7b5a67b8fa76a5e97f3fa084d25f..71112ebe686a4c5880977819a65264c5dc5d278e 100644
+--- a/osfmk/kern/kpc.h
++++ b/osfmk/kern/kpc.h
+@@ -191,6 +191,7 @@ int kpc_set_config_kernel(uint32_t classes, kpc_config_t *new_config);
+ #endif /* XNU_KERNEL_PRIVATE */
+ 
+ #ifdef MACH_KERNEL_PRIVATE
++#if CONFIG_CPU_COUNTERS
+ 
+ /* context switch callback for KPC */
+ 
+@@ -206,6 +207,13 @@ kpc_off_cpu(thread_t thread)
+ 		kpc_off_cpu_internal(thread);
+ 	}
+ }
++#else
++static inline void
++kpc_off_cpu(thread_t thread)
++{
++	(void)thread;
++}
++#endif /* CONFIG_CPU_COUNTERS */
+ 
+ #endif /* defined(MACH_KERNEL_PRIVATE) */
+ 
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index 2fc6931918bc004c1c35e65d7c82977559664b0c..6b51b52f1f7aee739fd565d6a07f37442de131aa 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -930,7 +930,11 @@ consdebug_putc(char c)
+ 	debug_putc(c);
+ 
+ 	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
+-	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
++	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	    && PE_kputc != console_write_unbuffered
++#endif
++	    ) {
+ 		PE_kputc(c);
+ 	} else if (!console_is_serial() && (PE_kputc == NULL)) {
+ 		/* Use SPTM's serial interface for early serial output. */
+@@ -946,7 +950,11 @@ consdebug_putc_unbuffered(char c)
+ 	debug_putc(c);
+ 
+ 	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
+-	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
++	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	    && PE_kputc != console_write_unbuffered
++#endif
++	    ) {
+ 		PE_kputc(c);
+ 	} else if (!console_is_serial() && (PE_kputc == NULL)) {
+ 		/* Use SPTM's serial interface for early serial output. */
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085f6d47c6517a929c12eb4369935b39fe41..8079ecccaf5654efe2c548410cfd30d81f50491b 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -168,7 +168,8 @@ TUNABLE(bool, support_bootcpu_shutdown, "support_bootcpu_shutdown", true);
+ TUNABLE(bool, support_bootcpu_shutdown, "support_bootcpu_shutdown", false);
+ #endif
+ 
+-#if __x86_64__ || XNU_ENABLE_PROCESSOR_EXIT
++/* Pong: on, so pong_cpu_perf=4 can switch the fast cores off while the screen is off (z134; root-only API otherwise unused) */
++#if __x86_64__ || XNU_ENABLE_PROCESSOR_EXIT || defined(ARM64_BOARD_CONFIG_PONG)
+ TUNABLE(bool, enable_processor_exit, "processor_exit", true);
+ #else
+ TUNABLE(bool, enable_processor_exit, "processor_exit", false);
+@@ -217,7 +218,9 @@ struct processor        PERCPU_DATA(processor);
+ static timer_call_func_t running_timer_funcs[] = {
+ 	[RUNNING_TIMER_QUANTUM] = thread_quantum_expire,
+ 	[RUNNING_TIMER_PREEMPT] = thread_preempt_expire,
++#if KPERF
+ 	[RUNNING_TIMER_KPERF] = kperf_timer_expire,
++#endif /* KPERF */
+ 	[RUNNING_TIMER_PERFCONTROL] = perfcontrol_timer_expire,
+ };
+ static_assert(sizeof(running_timer_funcs) / sizeof(running_timer_funcs[0])
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+index ea2e2c015e3dec5f9a82772cbacce4f50dcf6b4e..365a76306ad32716fade2f6e66448eb4c87f2d8d 100644
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -1633,3 +1633,20 @@ recount_usage_free(recount_topo_t topo, struct recount_usage *usage)
+ 	assert(_topo_allocates[topo]);
+ 	zfree(_recount_usage_zones[topo], usage);
+ }
++
++#if defined(ARM64_BOARD_CONFIG_PONG)
++/* Idle time of a CPU, for the EPSS policy in bsd/dev/pong_cpu_perf.c. */
++uint64_t pong_cpu_idle_mach(unsigned int cpu);
++uint64_t
++pong_cpu_idle_mach(unsigned int cpu)
++{
++	processor_t p = cpu_to_processor(cpu);
++	if (p == PROCESSOR_NULL || p->state == PROCESSOR_OFF_LINE) {
++		return UINT64_MAX;
++	}
++	struct recount_usage usage = {0};
++	uint64_t idle = 0;
++	recount_processor_usage(&p->pr_recount, &usage, &idle);
++	return idle;
++}
++#endif
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 9d423cffa74bff4cb7b476f72acb14742dcdc124..6f49520f0c7caf996484f734320afc86c057e398 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1471,10 +1471,33 @@ sched_clutch_destroy(
+  * preference stored at the clutch_bucket_group.
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++/*
++ * pong_prefer_cluster=N (boot-arg; the USB command `prefer N` writes it at run time): every thread
++ * group prefers cluster N. Nothing on this board plays the performance controller's part, so
++ * scbg_preferred_pset stays at the boot pset (Silver) for every group. -1: as before.
++ */
++TUNABLE_WRITEABLE(int, pong_prefer_cluster, "pong_prefer_cluster", -1);
++#endif
++
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	pset_id_t pset_id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	int cluster_id = os_atomic_load(&pong_prefer_cluster, relaxed);
++	if (cluster_id >= 0 && (unsigned int)cluster_id < ml_get_cluster_count()) {
++		pset_id = cluster_id_to_pset_id[cluster_id];
++	}
++	/*
++	 * Every pset exists from sched_init(), but its CPUs only come online later, and pong_cpu_perf
++	 * can turn the fast ones off again. Until one is available, use the boot pset.
++	 */
++	if (!pset_is_recommended(pset_for_id(pset_id))) {
++		return sched_boot_pset->pset_id;
++	}
++#endif
++	return pset_id;
+ }
+ 
+ static pset_id_t
+@@ -6449,6 +6472,36 @@ sched_edge_tg_preferred_pset_change(struct thread_group *tg, pset_id_t tg_bucket
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++/*
++ * pong_task_prefer_cluster(): every QoS bucket of the task's thread group prefers this cluster, and
++ * its running and runnable threads move there. The USB command `tgprefer NAME N` calls it.
++ */
++extern struct thread_group *task_coalition_get_thread_group(task_t task);
++kern_return_t pong_task_prefer_cluster(task_t task, uint32_t cluster_id);
++
++kern_return_t
++pong_task_prefer_cluster(task_t task, uint32_t cluster_id)
++{
++	pset_id_t preferred[TH_BUCKET_SCHED_MAX];
++	struct thread_group *tg;
++
++	if (task == TASK_NULL || cluster_id >= ml_get_cluster_count()) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	tg = task_coalition_get_thread_group(task);
++	if (tg == NULL) {
++		return KERN_FAILURE;
++	}
++	for (int bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++		preferred[bucket] = cluster_id_to_pset_id[cluster_id];
++	}
++	sched_edge_tg_preferred_pset_change(tg, preferred,
++	    SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING | SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNABLE);
++	return KERN_SUCCESS;
++}
++#endif
++
+ /*
+  * sched_edge_pset_made_schedulable()
+  *
+@@ -6581,6 +6634,13 @@ sched_edge_cpu_init_completed(void)
+ 				 * values when deciding to enforce performance islands for certain buckets.
+ 				 */
+ #endif /* CONFIG_SCHED_PERF_ISLANDS */
++#if defined(ARM64_BOARD_CONFIG_PONG)
++				/* Gold -> Prime only for a larger latency gain while Prime is busy; idle Prime stays usable. */
++				if (psets_homogeneous && ml_get_die_cluster_id(src_pset->cluster_id) == 1 &&
++				    ml_get_die_cluster_id(dst_pset->cluster_id) == 2) {
++					edge_config.sce_migration_weight = 16;
++				}
++#endif
+ 				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
+ 				if (edge_config.sce_migration_allowed) {
+ 					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03b59befb2fdbbbf0e811097e1453869417..d1b07d24b4c8e31291eb4c3d38f75a709931f8a1 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5109,6 +5109,27 @@ choose_processor(
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	/*
++	 * ArmCpu ranks the idle cores of this pset, and an idle core wins over the last-processor hint.
++	 * Realtime threads, bound threads and unrecommended cores are left to the code below. The caller
++	 * holds the pset lock, as for the native search.
++	 */
++	extern uint64_t pong_cpu_preferred_idle_mask(uint64_t available);
++	if (thread->bound_processor == PROCESSOR_NULL && thread->sched_pri < BASEPRI_RTQUEUES) {
++		uint64_t available = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask;
++		uint64_t preferred = pong_cpu_preferred_idle_mask(available) & available;
++		int cpu = lsb_next(preferred, pset->cpu_preferred_last_chosen);
++		if (cpu < 0) {
++			cpu = lsb_first(preferred);
++		}
++		if (cpu >= 0) {
++			pset->cpu_preferred_last_chosen = cpu;
++			return processor_array[cpu];
++		}
++	}
++#endif
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 0125a33c5f9d00b56abb21b89e24705e7cd861db..556b007e801c4107912fc5a320659015a3a4147f 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -838,6 +838,10 @@ kernel_bootstrap_thread(void)
+ 	kernel_bootstrap_log("vnguard_policy_init");
+ 	vnguard_policy_init();
+ #endif
++#if defined(PONG) && (DEVELOPMENT || DEBUG) && !SECURE_KERNEL
++	extern void minimac_policy_init(void);
++	minimac_policy_init();
++#endif
+ #endif
+ 
+ #if CONFIG_DTRACE
+@@ -865,6 +869,7 @@ kernel_bootstrap_thread(void)
+ 	csm_initialize_provisioning_profiles();
+ #endif
+ 
++#if !defined(PONG) || (defined(XNU_NATIVE_TRUST_CACHE) && XNU_NATIVE_TRUST_CACHE)
+ 	kernel_bootstrap_log("trust_cache_init");
+ 
+ 	/* Initialize the runtime for the trust cache interface */
+@@ -873,6 +878,8 @@ kernel_bootstrap_thread(void)
+ 	/* Load the static and engineering trust caches */
+ 	load_static_trust_cache();
+ 
++#endif
++
+ 	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
+ 
+ 	/*
+diff --git a/osfmk/kperf/kperf.h b/osfmk/kperf/kperf.h
+index 05903a433ef451b1b63c931142343b8b628aa7b8..079ef4df2a4f26f5ffd875b793242c865089502f 100644
+--- a/osfmk/kperf/kperf.h
++++ b/osfmk/kperf/kperf.h
+@@ -142,6 +142,7 @@ kperf_make_runnable(thread_t thread, int interrupt)
+ 	}
+ }
+ 
++#if KPERF
+ static inline void
+ kperf_running_setup(processor_t processor, uint64_t now)
+ {
+@@ -150,6 +151,14 @@ kperf_running_setup(processor_t processor, uint64_t now)
+ 		kptimer_running_setup(processor, now);
+ 	}
+ }
++#else
++static inline void
++kperf_running_setup(processor_t processor, uint64_t now)
++{
++	(void)processor;
++	(void)now;
++}
++#endif /* KPERF */
+ 
+ /*
+  * Should only be called by platform code at the end of each interrupt.
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 310719ae79daeef56e49aea8a0acd5965b841514..e7959602b6d731b64ccb72f48a8505aa6432d83a 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -360,7 +360,9 @@ random_cpu_init(int cpu)
+ 	assert3s(cpu, !=, boot_cpu_id);
+ 
+ 	if (!prng_ready) {
+-		panic("random_cpu_init: kernel prng has not been installed");
++		/* Pong: go on without this CPU's generator, but leave a trace of it. */
++		printf("random_cpu_init: kernel prng has not been installed, cpu %d has no generator\n", cpu);
++		return;
+ 	}
+ 
+ 	prng_funcs.initgen(prng_ctx, cpu);
+@@ -370,6 +372,10 @@ random_cpu_init(int cpu)
+ __mockable void
+ read_random(void * buffer, u_int numbytes)
+ {
++	if (__improbable(!prng_ready)) {
++		read_erandom(buffer, numbytes);
++		return;
++	}
+ 	prng_funcs.refresh(prng_ctx);
+ 	read_random_generate(buffer, numbytes);
+ }
+@@ -412,6 +418,10 @@ read_random_generate(uint8_t *buffer, size_t numbytes)
+ int
+ write_random(void * buffer, u_int numbytes)
+ {
++	if (__improbable(!prng_ready)) {
++		return 0;
++	}
++
+ 	/*
+ 	 * The reseed function requires at least 16 bytes of input entropy,
+ 	 * hence we always pass the entire seed below, even if it isn't "full".
