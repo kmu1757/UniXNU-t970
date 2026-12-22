@@ -66,15 +66,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ccache"; tar xzf ccache.tar.gz -C "$RUNNER_TEMP/ccache" --strip-components 1
           "$RUNNER_TEMP/ccache/ccache" --version | head -n 1
           echo "$RUNNER_TEMP/ccache" >> "$GITHUB_PATH"
-          # Only the driver archives need these.
-          if [ "$STAGE" = full ]; then
-            command -v dtc >/dev/null || needed+=(dtc)
-            for k in llvm@18 lld; do [ -d "$(brew --prefix)/opt/$k" ] || needed+=("$k"); done
-          fi
           [ ${#needed[@]} -eq 0 ] || brew install "${needed[@]}"
           xcodebuild -version
-          # Not on PATH: LLVM's nm and clang would shadow Xcode's.
-          if [ "$STAGE" = full ]; then echo "PONG_LLVM=$(brew --prefix)/opt/llvm@18/bin" >> "$GITHUB_ENV"; fi
+          # The ath11k archive needs llvm-nm and llvm-objcopy; the image has LLVM 20 from Homebrew. Named one by one
+          # and not put on PATH: LLVM's nm and clang would shadow Xcode's. Nothing in a kernel build uses dtc or lld.
+          if [ "$STAGE" = full ]; then
+            llvm=$(brew --prefix)/opt/llvm@20/bin
+            "$llvm/llvm-objcopy" --version
+            echo "PONG_LLVM_NM=$llvm/llvm-nm" >> "$GITHUB_ENV"
+            echo "PONG_LLVM_OBJCOPY=$llvm/llvm-objcopy" >> "$GITHUB_ENV"
+          fi
       - name: sources
         run: |
           set -euo pipefail
@@ -110,7 +111,7 @@ jobs:
           touch build-27.log
           # GitHub runs this with bash -e: find fails when a step before the build stopped and x27/tree/build is missing.
           logs="build-27.log $(find x27/tree/build -name '*.log' 2>/dev/null | tr '\n' ' ' || true)"
-          pattern='error:|Undefined symbols|undefined symbol:|Patch does not apply|refusing|No rule to make target|ld: library'
+          pattern='error:|RuntimeError|AssertionError|unimplemented ath11k imports|compile failures|Undefined symbols|undefined symbol:|Patch does not apply|refusing|No rule to make target|ld: library'
           # Not the source lines clang quotes under a warning ("  123 | error:"): XNU has labels and strings like that.
           found=$(grep -hE "$pattern" $logs | grep -vE '^ *[0-9]+ \| ' | awk '!seen[$0]++' | head -n 400 || true)
           kernel=x27/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_PONG/mach.development.pong
