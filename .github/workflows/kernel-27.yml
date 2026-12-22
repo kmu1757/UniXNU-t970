@@ -72,7 +72,7 @@ jobs:
       - name: sources
         run: |
           set -euo pipefail
-          python3 device/xnu27/build.py --work "$PWD/x27" --prepare-only
+          python3 device/xnu27/build.py --work "$PWD/x27" --prepare-only 2>&1 | tee build-27.log
           python3 device/xnu27/check.py --require-stage --xnu x27/tree/refer/xnu
       - name: restore ccache
         uses: actions/cache/restore@v4
@@ -89,19 +89,21 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$CCACHE_DIR"; ccache -z >/dev/null || true
-          python3 device/xnu27/build.py --work "$PWD/x27" 2>&1 | tee build-27.log
+          python3 device/xnu27/build.py --work "$PWD/x27" 2>&1 | tee -a build-27.log
       - name: result
         id: result
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: |
           set -uo pipefail
           # Save the cache only when it gained something worth a slot.
-          misses=$(ccache --print-stats 2>/dev/null | awk '$1 == "cache_miss" {print $2}')
+          misses=$(ccache --print-stats 2>/dev/null | awk '$1 == "cache_miss" {print $2}' || true)
           [ "${misses:-0}" -lt 300 ] || echo "save_cache=1" >> "$GITHUB_OUTPUT"
           touch build-27.log
-          logs="build-27.log $(find x27/tree/build -name '*.log' 2>/dev/null | tr '\n' ' ')"
-          pattern='error:|Undefined symbols|undefined symbol:|Patch does not apply|refusing'
-          found=$(grep -hE "$pattern" $logs | awk '!seen[$0]++' | head -n 400 || true)
+          # GitHub runs this with bash -e: find fails when a step before the build stopped and x27/tree/build is missing.
+          logs="build-27.log $(find x27/tree/build -name '*.log' 2>/dev/null | tr '\n' ' ' || true)"
+          pattern='error:|Undefined symbols|undefined symbol:|Patch does not apply|refusing|No rule to make target|ld: library'
+          # Not the source lines clang quotes under a warning ("  123 | error:"): XNU has labels and strings like that.
+          found=$(grep -hE "$pattern" $logs | grep -vE '^ *[0-9]+ \| ' | awk '!seen[$0]++' | head -n 400 || true)
           kernel=x27/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_PONG/mach.development.pong
           if [ -f "$kernel" ]; then
             mkdir -p kernel; cp "$kernel" kernel/
@@ -115,7 +117,7 @@ jobs:
           fi
           {
             echo "### kernel-27 ${{ steps.stage.outputs.name }}: ${n} error line(s), kernel $([ -f "$kernel" ] && echo built || echo missing)"
-            echo '```'; printf '%s\n' "$found" | head -n 200; echo '```'
+            echo '```'; printf '%s\n' "$found" | head -n 200 || true; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           [ "$n" -eq 0 ] && [ -f "$kernel" ]
       - name: save ccache
