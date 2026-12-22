@@ -1,0 +1,1033 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 7244f57fccbf91ebea70e3156f7ad5d0814b1edb..9ccae50ce9446be18ad67bb0d2c9a42cb93551b9 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -91,6 +91,10 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #endif /* HIBERNATION */
+ 
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++#include <arm64/pong_ramoops_console.h>
++#endif
++
+ extern void     patch_low_glo(void);
+ extern int      serial_init(void);
+ extern void sleep_token_buffer_init(void);
+@@ -552,6 +556,16 @@ arm_init(
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif  /* __ARM_PAN_AVAILABLE__ */
++#if defined(PONG_LEGACY_UACCESS) && PONG_LEGACY_UACCESS
++	/* SM8475 supports PAN even when the generic copyio implementation does
++	 * not use it. Keep exception entry from silently re-enabling it. The
++	 * default SCTLR also carries SPAN so later CPU setup stays consistent. */
++	uint64_t pong_sctlr = __builtin_arm_rsr64("SCTLR_EL1");
++	__builtin_arm_wsr64("SCTLR_EL1", pong_sctlr | SCTLR_PAN_UNCHANGED);
++	__asm__ volatile("isb" ::: "memory");
++	__builtin_arm_wsr("pan", 0);
++	__asm__ volatile("isb" ::: "memory");
++#endif
+ 
+ #if HAS_MTE
+ 	panic("This code path should never be hit: MTE devices should always flow through the SPTM-assisted init");
+@@ -581,10 +595,29 @@ arm_init(
+ 	gDramSize = *dram_size;
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
++	/*
++	 * gts7xlwifi: DarwinBoot hands over only its first-fit window inside the firmware's
++	 * conventional run, and every byte it loaded lies below TopOfKernelData. The DRAM above
++	 * the window up to t970-dram-end is plain RAM. Extend args->memSize here before arm_vm_init.
++	 */
++	{
++		uint64_t dram_end = 0;
++		if (PE_parse_boot_argn("t970-dram-end", &dram_end, sizeof(dram_end)) &&
++		    dram_end <= 0x280000000ULL && !(dram_end & 0x1fffffULL) &&
++		    dram_end > args->physBase + args->memSize) {
++			args->memSize = dram_end - args->physBase;
++			args->memSizeActual = args->memSize;
++		}
++	}
++
+ 	boot_progress_stage("arm_vm_init enter");
+ 	arm_vm_init(xmaxmem, args);
+ 	boot_progress_stage("arm_vm_init returned");
+ 
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++	(void)pong_ramoops_console_init();
++#endif
++
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+ 	}
+@@ -599,6 +632,16 @@ arm_init(
+ 	const unsigned int serial_exists = serial_init();
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 	kprintf("kprintf initialized\n");
++#if defined(PONG)
++	const ml_topology_info_t *top = ml_get_topology_info();
++	printf("Pong bring-up: managed RAM %llu MiB, %u active CPUs, %u clusters (%u Silver/E, %u Gold/P, %u Prime/P)\n",
++	    pong_ram_bytes >> 20, top->num_cpus, top->num_clusters,
++	    top->num_clusters > 0 ? top->clusters[0].num_cpus : 0,
++	    top->num_clusters > 1 ? top->clusters[1].num_cpus : 0,
++	    top->num_clusters > 2 ? top->clusters[2].num_cpus : 0);
++    printf("Pong RAM: %u owned banks, %llu MiB managed before kernel reservations, 4 KiB pages\n",
++        pong_ram_range_count, pong_ram_bytes >> 20);
++#endif
+ 
+ 	serialmode = 0;
+ 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
+@@ -737,6 +780,11 @@ arm_init_cpu(
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
+ 
++#if defined(GENERIC_PSCI_SMP)
++	extern void psci_smp_cpu_reached(uint32_t);
++	psci_smp_cpu_reached(2); /* PSCI_SMP_CPU_IN_KERNEL */
++#endif
++
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs(false);
+ #endif
+diff --git a/osfmk/arm/pmap.h b/osfmk/arm/pmap.h
+index 223d5b12bab7fe003aaed5e2f43e7566772984f7..74fb15b770f5f48f5ecd4d864b9ae43498965e57 100644
+--- a/osfmk/arm/pmap.h
++++ b/osfmk/arm/pmap.h
+@@ -45,3 +45,17 @@
+ #else
+ #include <arm/pmap/pmap.h>
+ #endif
++
++#if defined(PONG) && !defined(ASSEMBLER) && !defined(__ASSEMBLER__)
++/* Loader-owned, discontiguous DRAM. Entry 0 is the contiguous bootstrap bank. */
++#define PONG_RAM_RANGE_MAX 64
++struct pong_ram_range { uint64_t start, end, first_page; };
++__BEGIN_DECLS
++extern struct pong_ram_range pong_ram_ranges[PONG_RAM_RANGE_MAX];
++extern unsigned pong_ram_range_count;
++extern uint64_t pong_ram_bytes;
++bool pmap_pong_pa_valid(uint64_t pa);
++unsigned pmap_pong_pa_index(uint64_t pa);
++uint64_t pmap_pong_index_pa(unsigned index);
++__END_DECLS
++#endif
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index e066cfcd65693838baba3bc08543b6878a90fe56..31ac5c5a95161c28ed2bb81962caf72b6c0c6874 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1582,7 +1582,7 @@ pmap_set_xprr_perm(
+ {
+ 	pvh_assert_locked(pai);
+ 
+-	const vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	const vm_offset_t kva = phystokv(pmap_pong_index_pa(pai));
+ 	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
+ 
+ 	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
+@@ -2400,8 +2400,14 @@ pmap_bootstrap(
+ 
+ 	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
+ 
+-	vm_first_phys = gPhysBase;
+-	vm_last_phys = trunc_page(avail_end);
++    vm_first_phys = gPhysBase;
++    vm_last_phys = trunc_page(avail_end);
++#if defined(PONG)
++    for (unsigned i = 1; i < pong_ram_range_count; i++) {
++        if (pong_ram_ranges[i].start < vm_first_phys) vm_first_phys = pong_ram_ranges[i].start;
++        if (pong_ram_ranges[i].end > vm_last_phys) vm_last_phys = pong_ram_ranges[i].end;
++    }
++#endif
+ 
+ 	queue_init(&map_pmap_list);
+ 	queue_enter(&map_pmap_list, kernel_pmap, pmap_t, pmaps);
+@@ -2759,11 +2765,102 @@ pmap_virtual_region(
+ 
+ static unsigned int avail_page_count = 0;
+ static bool need_ram_ranges_init = true;
++#if defined(PONG)
++static unsigned pong_free_bank = 1;
++static uint64_t pong_free_cursor;
++#endif
+ 
+ /*
+  * Initialize the count of available pages. No lock needed here,
+  * as this code is called while kernel boot up is single threaded.
+  */
++/*
++ * gts7xlwifi: DRAM ranges inside [first_avail, avail_end) that the VM must never hand out, from the ADT's
++ * /chosen/t970-dram-holes (pairs of u64 base, size; page aligned). XNU keeps every managed page in one linear
++ * vm_pages array (a page's address is its index plus vm_pages_first_pnum), so pmap_next_page() still returns the hole's
++ * pages in order; pmap_startup() marks them vmp_error, the bit of retired pages, and never frees them
++ * (osfmk/vm/vm_resident.c).
++ */
++#define T970_DRAM_HOLES_MAX 16
++static pmap_paddr_t t970_hole_base[T970_DRAM_HOLES_MAX], t970_hole_end[T970_DRAM_HOLES_MAX];
++static unsigned int t970_hole_count;
++
++static void
++t970_read_dram_holes(void)
++{
++	DTEntry chosen;
++	void const *prop = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "t970-dram-holes", &prop, &size) != kSuccess || !prop || (size % 16)) {
++		return;
++	}
++	for (unsigned int i = 0; i < size / 16 && t970_hole_count < T970_DRAM_HOLES_MAX; i++) {
++		uint64_t base, len;
++		memcpy(&base, (const uint8_t *)prop + 16 * i, 8);
++		memcpy(&len, (const uint8_t *)prop + 16 * i + 8, 8);
++		if (!len || (base & PAGE_MASK) || (len & PAGE_MASK) || base + len < base) {
++			continue;
++		}
++		t970_hole_base[t970_hole_count] = base;
++		t970_hole_end[t970_hole_count] = base + len;
++		t970_hole_count++;
++	}
++}
++
++bool t970_pmap_page_in_hole(ppnum_t pn);
++bool
++t970_pmap_page_in_hole(ppnum_t pn)
++{
++	const pmap_paddr_t pa = ptoa(pn);
++	for (unsigned int i = 0; i < t970_hole_count; i++) {
++		if (pa >= t970_hole_base[i] && pa < t970_hole_end[i]) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * gts7xlwifi: boot-arg t970-memtest=1 writes and reads back every managed page at or above 0x200000000 before the VM
++ * owns any of it (CPU only, no device DMA), to tell protected or bad DRAM from a device writing to a wrong address.
++ */
++uint64_t t970_memtest_result[6];   /* low, high, pages, bad words, first bad PA, done */
++
++static void
++t970_memtest(void)
++{
++	uint64_t enable = 0;
++	if (!PE_parse_boot_argn("t970-memtest", &enable, sizeof(enable)) || !enable) {
++		return;
++	}
++	const pmap_paddr_t lo = first_avail > 0x200000000ULL ? first_avail : 0x200000000ULL, hi = avail_end;
++	uint64_t pages = 0, bad = 0, first_bad = 0;
++	t970_memtest_result[0] = lo;
++	t970_memtest_result[1] = hi;
++	for (int pass = 0; pass < 2; pass++) {
++		for (pmap_paddr_t pa = lo; pa < hi; pa += PAGE_SIZE) {
++			if (t970_pmap_page_in_hole((ppnum_t)atop(pa))) {
++				continue;
++			}
++			volatile uint64_t *w = (volatile uint64_t *)phystokv(pa);
++			for (unsigned int i = 0; i < PAGE_SIZE / 8; i++) {
++				const uint64_t want = (pa + 8 * i) ^ 0xa5c35a3cf00f0ff0ULL;
++				if (pass == 0) {
++					w[i] = want;
++				} else if (w[i] != want && !bad++) {
++					first_bad = pa + 8 * i;
++				}
++			}
++			pages += pass;
++		}
++	}
++	t970_memtest_result[2] = pages;
++	t970_memtest_result[3] = bad;
++	t970_memtest_result[4] = first_bad;
++	t970_memtest_result[5] = 1;
++}
++
+ static void
+ initialize_ram_ranges(void)
+ {
+@@ -2773,8 +2870,13 @@ initialize_ram_ranges(void)
+ 	assert(first <= end);
+ 	assert(first == (first & ~PAGE_MASK));
+ 	assert(end == (end & ~PAGE_MASK));
+-	avail_page_count = atop(end - first);
++    avail_page_count = atop(end - first);
++#if defined(PONG)
++    avail_page_count += (unsigned)atop(pong_ram_bytes - gPhysSize);
++#endif
+ 
++	t970_read_dram_holes();
++	t970_memtest();
+ 	need_ram_ranges_init = false;
+ }
+ 
+@@ -2795,7 +2897,11 @@ pmap_free_pages_span(
+ 	if (need_ram_ranges_init) {
+ 		initialize_ram_ranges();
+ 	}
+-	return (unsigned int)atop(avail_end - first_avail);
++#if defined(PONG)
++    return avail_page_count;
++#else
++    return (unsigned int)atop(avail_end - first_avail);
++#endif
+ }
+ 
+ 
+@@ -2823,8 +2929,23 @@ pmap_next_page(
+ 		--avail_page_count;
+ 		return TRUE;
+ 	}
+-	assert(avail_page_count == 0);
+-	return FALSE;
++#if defined(PONG)
++    while (pong_free_bank < pong_ram_range_count) {
++        const struct pong_ram_range *r = &pong_ram_ranges[pong_free_bank];
++        if (!pong_free_cursor) pong_free_cursor = r->start;
++        if (pong_free_cursor < r->end) {
++            *pnum = (ppnum_t)atop(pong_free_cursor);
++            pong_free_cursor += PAGE_SIZE;
++            assert(avail_page_count > 0);
++            --avail_page_count;
++            return TRUE;
++        }
++        pong_free_bank++;
++        pong_free_cursor = 0;
++    }
++#endif
++    assert(avail_page_count == 0);
++    return FALSE;
+ }
+ 
+ /**
+@@ -4171,7 +4292,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+ {
+ #if __ARM_PTE_PHYSMAP__
+ 	pvh_assert_locked(pai);
+-	vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	vm_offset_t kva = phystokv(pmap_pong_index_pa(pai));
+ 	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
+ 
+ 	pt_entry_t tmplate = *pte_p;
+@@ -7859,6 +7980,11 @@ pmap_disconnect(
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
++#if defined(PONG)
++    for (unsigned i = 0; i < pong_ram_range_count; i++)
++        if (ptoa(first) < pong_ram_ranges[i].end && ptoa(last) >= pong_ram_ranges[i].start) return TRUE;
++    return FALSE;
++#else
+ 	if (ptoa(first) >= vm_last_phys) {
+ 		return FALSE;
+ 	}
+@@ -7867,6 +7993,7 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ 	}
+ 
+ 	return TRUE;
++#endif
+ }
+ 
+ /*
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+index 9c758b0e6e194f3c82c42b19a879f2f7e40593f8..328a1bbd77ec237dc4de2a7663cf4d4d566fbff1 100644
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -1214,6 +1214,24 @@ pmap_release_ppl_pages_to_kernel_internal(void)
+ }
+ #endif /* XNU_MONITOR */
+ 
++/* pmap_object has mem_size bytes, not the sparse physical address span.
++ * Use the same compact index as PV/VM metadata on banked Pong RAM. Both
++ * insertion and every removal must use this key; PA - gPhysBase may
++ * underflow for a bank below the primary one or exceed mem_size above it. */
++vm_object_offset_t
++pmap_page_object_offset(pmap_paddr_t pa)
++{
++#if defined(PONG)
++    unsigned index = pmap_pong_pa_index(pa);
++    if (index == UINT32_MAX) {
++        panic("%s: unmanaged page-table PA 0x%llx", __func__, pa);
++    }
++    return (vm_object_offset_t)index << PAGE_SHIFT;
++#else
++    return (vm_object_offset_t)(pa - gPhysBase);
++#endif
++}
++
+ /**
+  * Add a queue of VM pages to the pmap's VM object. This informs the VM that
+  * these pages are being used by the pmap and shouldn't be reused.
+@@ -1235,7 +1253,7 @@ pmap_enqueue_pages(vm_page_t list)
+ 
+ 	_vm_page_list_foreach_consume(mem, &list) {
+ 		const vm_object_offset_t offset =
+-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++		    pmap_page_object_offset(ptoa_64(VM_PAGE_GET_PHYS_PAGE(mem)));
+ 
+ 		vm_page_insert_internal(mem, pmap_object, offset,
+ 		    VM_KERN_MEMORY_PTE, VMPI_NONE, &delayed_acct);
+@@ -1553,7 +1571,7 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, pmap_page_object_offset(pa));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+@@ -2626,7 +2644,7 @@ pmap_remove_pv(
+ 	}
+ #endif /* PVH_FLAG_EXEC */
+ 	if (__improbable((pvh_flags & PVH_FLAG_FLUSH_NEEDED) && pvh_test_type(pvh, PVH_TYPE_NULL))) {
+-		pmap_flush_noncoherent_page((pmap_paddr_t)ptoa(pai) + vm_first_phys);
++		pmap_flush_noncoherent_page(pmap_pong_index_pa(pai));
+ 	}
+ 
+ 	*is_internal_p = is_internal;
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index f66dfba3b4ae2445f85574a22c9b2230d905ace8..bab0f2e9bf811da7d204642f5e9c8068e2d61e2d 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -62,6 +62,10 @@
+  */
+ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ 
++#if !defined(PONG)
++#define pmap_pong_index_pa(index) (vm_first_phys + (pmap_paddr_t)ptoa(index))
++#endif
++
+ /**
+  * Return whether the given address represents a kernel-managed physical page.
+  *
+@@ -74,7 +78,11 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
++#if defined(PONG)
++    return vm_last_phys != 0 && pmap_pong_pa_valid(pa);
++#else
++    return (pa >= vm_first_phys) && (pa < vm_last_phys);
++#endif
+ }
+ 
+ /**
+@@ -98,7 +106,11 @@ pa_valid(pmap_paddr_t pa)
+ static inline unsigned int
+ pa_index(pmap_paddr_t pa)
+ {
+-	return (unsigned int)atop(pa - vm_first_phys);
++#if defined(PONG)
++    return pmap_pong_pa_index(pa);
++#else
++    return (unsigned int)atop(pa - vm_first_phys);
++#endif
+ }
+ 
+ /* See the definition of pv_head_table for more information. */
+@@ -1845,6 +1857,7 @@ extern uint32_t pv_kern_alloc_initial_target;
+  * Functions exported to the rest of the internal pmap implementation.
+  */
+ extern void pmap_data_bootstrap(void);
++extern vm_object_offset_t pmap_page_object_offset(pmap_paddr_t);
+ extern void pmap_enqueue_pages(vm_page_t);
+ extern kern_return_t pmap_pages_alloc_zeroed(pmap_paddr_t *, unsigned, unsigned);
+ extern void pmap_pages_free(pmap_paddr_t, unsigned);
+diff --git a/osfmk/arm/pmap/pmap_ppl_interface.c b/osfmk/arm/pmap/pmap_ppl_interface.c
+index ad24fbf56dd876f2060347f41c69340a0bd3da29..e5c9e597179a00fcb459eb2726549e6460277d68 100644
+--- a/osfmk/arm/pmap/pmap_ppl_interface.c
++++ b/osfmk/arm/pmap/pmap_ppl_interface.c
+@@ -139,7 +139,7 @@ pmap_release_ppl_pages_to_kernel(void)
+ 		 */
+ 		vm_object_lock(pmap_object);
+ 
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, pmap_page_object_offset(pa));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index c108fa4a224c87e6ec89e53734ecc0fdc8539932..443b1440774f9e066cb0d0e37ea434d3f253a8a0 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -342,6 +342,10 @@ SECURITY_READ_ONLY_LATE(vm_offset_t)     static_memory_end;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)    avail_start;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)    avail_end;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)    real_avail_end;
++#if defined(PONG)
++/* Actual Pong DT gpu_micro_code_mem. Published only before VM allocation. */
++unsigned int pong_adreno_zap_reserved;
++#endif
+ SECURITY_READ_ONLY_LATE(unsigned long)   real_phys_size;
+ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_base = (vm_map_address_t)0;
+ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_end = (vm_map_address_t)0;
+@@ -368,7 +372,87 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
+-#if HAS_MTE
++#if defined(PONG)
++SECURITY_READ_ONLY_LATE(struct pong_ram_range) pong_ram_ranges[PONG_RAM_RANGE_MAX];
++SECURITY_READ_ONLY_LATE(unsigned) pong_ram_range_count;
++SECURITY_READ_ONLY_LATE(uint64_t) pong_ram_bytes;
++
++bool
++pmap_pong_pa_valid(uint64_t pa)
++{
++    for (unsigned i = 0; i < pong_ram_range_count; i++)
++        if (pa - pong_ram_ranges[i].start < pong_ram_ranges[i].end - pong_ram_ranges[i].start) return true;
++    return false;
++}
++unsigned
++pmap_pong_pa_index(uint64_t pa)
++{
++    for (unsigned i = 0; i < pong_ram_range_count; i++) {
++        const struct pong_ram_range *r = &pong_ram_ranges[i];
++        uint64_t offset = pa - r->start;
++        if (offset < r->end - r->start)
++            return (unsigned)(r->first_page + (offset >> PAGE_SHIFT));
++    }
++    return UINT32_MAX;
++}
++uint64_t
++pmap_pong_index_pa(unsigned index)
++{
++    for (unsigned i = 0; i < pong_ram_range_count; i++) {
++        const struct pong_ram_range *r = &pong_ram_ranges[i];
++        uint64_t pages = (r->end - r->start) >> PAGE_SHIFT;
++        uint64_t offset = (uint64_t)index - r->first_page;
++        if (offset < pages)
++            return r->start + (offset << PAGE_SHIFT);
++    }
++    panic("Pong RAM: invalid dense page index %u", index);
++}
++static void
++pong_ram_init(boot_args *args)
++{
++    DTEntry chosen;
++    unsigned length = 0;
++    const void *property = NULL;
++    uint64_t wire[4 + PONG_RAM_RANGE_MAX * 2];
++    pong_ram_ranges[0] = (struct pong_ram_range){args->physBase, args->physBase + args->memSize, 0};
++    pong_ram_range_count = 1;
++    pong_ram_bytes = args->memSize;
++    if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++        SecureDTGetProperty(chosen, "darwinboot-memory-ranges", &property, &length) != kSuccess ||
++        !property || length != sizeof(wire)) return;
++    /* Apple DT properties have four-byte alignment. Early SCTLR_EL1 may still
++     * enforce alignment, so do not read this wire payload with uint64_t loads.
++     * Volatile byte reads also prevent widening before the aligned local copy. */
++    const volatile uint8_t *source = (const volatile uint8_t *)property;
++    for (unsigned i = 0; i < sizeof(wire); i++)
++        ((uint8_t *)wire)[i] = source[i];
++    if (wire[0] != 1 || !wire[1] || wire[1] > PONG_RAM_RANGE_MAX || wire[3] ||
++        wire[4] != args->physBase || wire[5] != args->memSize) return;
++    uint64_t total = args->memSize;
++    for (unsigned i = 1; i < wire[1]; i++) {
++        uint64_t start = wire[4 + i * 2], size = wire[5 + i * 2];
++        if (!start || !size || ((start | size) & PAGE_MASK) ||
++            start > UINT64_MAX - size || size > (12ULL << 30) || total > (12ULL << 30) - size) return;
++        for (unsigned j = 0; j < i; j++) {
++            uint64_t other = wire[4 + j * 2], bytes = wire[5 + j * 2];
++            if (start < other + bytes && other < start + size) return;
++        }
++        total += size;
++    }
++    if (wire[2] != total) return;
++    for (unsigned i = 1; i < wire[1]; i++) {
++        uint64_t start = wire[4 + i * 2], size = wire[5 + i * 2];
++        pong_ram_ranges[i] = (struct pong_ram_range){start, start + size, pong_ram_bytes >> PAGE_SHIFT};
++        pong_ram_bytes += size;
++    }
++    pong_ram_range_count = (unsigned)wire[1];
++}
++
++#endif
++
++#if defined(PONG)
++#define PTOV_TABLE_SIZE (8 + PONG_RAM_RANGE_MAX)
++#elif HAS_MTE
+ #define PTOV_TABLE_SIZE 9
+ #else /* HAS_MTE */
+ #define PTOV_TABLE_SIZE 8
+@@ -1564,6 +1648,58 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+ 	++ptov_index;
+ }
+ 
++
++#if defined(PONG)
++/* Additional banks do not have an old gVirtBase + PA - gPhysBase alias.
++ * Emit their final aperture directly. All table pages remain in the primary
++ * boot allocation until TTBR1 switches; never dereference an extra bank here. */
++static void
++pong_map_extra_bank(ptov_table_entry *entries, const struct pong_ram_range *bank)
++{
++    assert(!kva_active && ptov_index && ptov_index < PTOV_TABLE_SIZE);
++    ptov_table_entry *e = &entries[ptov_index];
++    e->pa = bank->start;
++    e->va = entries[ptov_index - 1].va + entries[ptov_index - 1].len;
++    vm_map_address_t wanted_offset = e->pa & ARM_TT_TWIG_OFFMASK;
++    if ((e->va & ARM_TT_TWIG_OFFMASK) <= wanted_offset)
++        e->va = (e->va & ~ARM_TT_TWIG_OFFMASK) + wanted_offset;
++    else e->va = ROUND_TWIG(e->va) + wanted_offset;
++    e->len = bank->end - bank->start;
++    assert(e->va + e->len <= physmap_end);
++    pmap_paddr_t pa = e->pa;
++    vm_map_address_t va = e->va;
++    while (pa < bank->end) {
++        tt_entry_t *l2 = arm_kva_to_tte(va);
++        if (!(va & ARM_TT_L2_OFFMASK) && !(pa & ARM_TT_L2_OFFMASK) &&
++            bank->end - pa >= ARM_TT_L2_SIZE) {
++            assert(*l2 == ARM_TTE_EMPTY);
++            *l2 = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK |
++                ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX | ARM_TTE_BLOCK_PNX |
++                ARM_TTE_BLOCK_AP(AP_RWNA) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++                ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
++            pa += ARM_TT_L2_SIZE; va += ARM_TT_L2_SIZE;
++            continue;
++        }
++        pt_entry_t *l3;
++        if (*l2 == ARM_TTE_EMPTY) {
++            l3 = (pt_entry_t *)alloc_ptpage(FALSE);
++            bzero(l3, ARM_PGBYTES);
++            *l2 = pa_to_tte(kvtophys((vm_offset_t)l3)) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++        } else {
++            assert((*l2 & ARM_TTE_TYPE_MASK) == ARM_TTE_TYPE_TABLE);
++            l3 = (pt_entry_t *)phystokv(*l2 & ARM_TTE_TABLE_MASK);
++        }
++        const unsigned index = (va & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT;
++        assert(l3[index] == ARM_PTE_EMPTY);
++        l3[index] = pa | ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_NX | ARM_PTE_PNX |
++            ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_AP(AP_RWNA) |
++            ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
++        pa += ARM_PGBYTES; va += ARM_PGBYTES;
++    }
++    ptov_index++;
++}
++#endif
++
+ #if XNU_MONITOR
+ 
+ SECURITY_READ_ONLY_LATE(static boolean_t) keep_linkedit = FALSE;
+@@ -1658,6 +1794,13 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
+ 
++#if defined(PONG)
++    for (unsigned i = 1; i < pong_ram_range_count; i++) {
++        const struct pong_ram_range *r = &pong_ram_ranges[i];
++        pong_map_extra_bank(temp_ptov_table, r);
++    }
++#endif
++
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1859,7 +2002,34 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 * in units of the hardware page size and should not need similar treatment.
+ 	 */
+ 	gPhysSize = mem_size = ((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase;
++
++#if defined(PONG)
++    pong_ram_init(args);
++    if (memory_size && memory_size < pong_ram_bytes) {
++        uint64_t remaining = memory_size & ~PAGE_MASK;
++        unsigned kept = 0;
++        pong_ram_bytes = 0;
++        for (unsigned i = 0; i < pong_ram_range_count && remaining; i++) {
++            struct pong_ram_range *r = &pong_ram_ranges[i];
++            uint64_t bytes = r->end - r->start;
++            if (bytes > remaining) bytes = remaining;
++            r->end = r->start + bytes;
++            r->first_page = pong_ram_bytes >> PAGE_SHIFT;
++            pong_ram_bytes += bytes;
++            remaining -= bytes;
++            kept++;
++        }
++        pong_ram_range_count = kept;
++        if (!kept || pong_ram_ranges[0].end < args->topOfKernelData)
++            panic("Pong RAM: maxmem excludes the kernel");
++    }
++    gPhysSize = real_phys_size = pong_ram_ranges[0].end - gPhysBase;
++    mem_size = pong_ram_bytes;
++#endif
+ 	mem_actual = args->memSizeActual ? args->memSizeActual : mem_size;
++#if defined(PONG)
++    if (memory_size && mem_actual > memory_size) mem_actual = memory_size;
++#endif
+ 
+ 	if ((memory_size != 0) && (mem_size > memory_size)) {
+ 		mem_size = memory_size;
+@@ -1906,7 +2076,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	physmap_end = physmap_base + real_phys_size;
+ #else
+ 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	physmap_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -1959,6 +2129,30 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	first_avail_phys = avail_start = args->topOfKernelData;
+ 
++#if defined(PONG)
++	unsigned int pong_gpu_requested = 0, pong_gpu_zap = 0;
++	/* pong_gpu_zap=1: the same reservation for `gpuprobe cpzap` (pong_gpu_gmu.c) without pong_adreno_start, which also
++	 * makes ArmDTPlatform start the PongAdreno driver */
++	(void)PE_parse_boot_argn("pong_gpu_zap", &pong_gpu_zap, sizeof(pong_gpu_zap));
++	if ((PE_parse_boot_argn("pong_adreno_start", &pong_gpu_requested,
++	    sizeof(pong_gpu_requested)) && pong_gpu_requested == 1) || pong_gpu_zap == 1) {
++		/* SM-T970 (SM8250): pil_gpu_region@8681a000 reg = <0x0 0x9031a000 0x0 0x2000> (gts7xlwifi.dts:34582-34585) */
++		const uint64_t zap = 0x9031a000ULL, zap_end = zap + 0x2000;
++		if (zap_end <= gPhysBase || zap >= gPhysBase + mem_size) {
++			/* Outside this XNU window: the real DT reservation is unmanaged. */
++			pong_adreno_zap_reserved = 1;
++		} else if (zap >= gPhysBase && zap_end <= gPhysBase + mem_size &&
++		    avail_start <= zap) {
++			/* A contiguous boot allocator cannot split its static prefix.
++			 * Retain the prefix through ZAP before ANY early table/VM
++			 * allocation can recycle it. The rest of the4GiB stays usable. */
++			avail_start = zap_end;
++			pong_adreno_zap_reserved = 1;
++		}
++		/* If payload already overlaps it, leave unowned: GPU must skip ZAP. */
++	}
++#endif
++
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ 	arm_replace_identity_map();
+ #endif
+@@ -1974,7 +2168,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
+ 	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
+ 	bzero(cpu_tte, ARM_PGBYTES);
+-	avail_end = gPhysBase + mem_size;
++	avail_end = gPhysBase + gPhysSize; /* bootstrap allocations stay in the primary bank */
+ 	assert(!(avail_end & PAGE_MASK));
+ 
+ #if KASAN
+diff --git a/osfmk/arm64/copyio.c b/osfmk/arm64/copyio.c
+index 506754ccf8efdc68b1901ec2e8a3f0b9fba1d2ce..d9bca740a29d39fbd23c2778719c8ccc90fd7aa8 100644
+--- a/osfmk/arm64/copyio.c
++++ b/osfmk/arm64/copyio.c
+@@ -29,6 +29,10 @@
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+ #include <kern/thread.h>
++#if defined(ARM64_BOARD_CONFIG_PONG)
++#include <pexpert/arm64/board_config.h>
++#endif
++extern void pong_init_note(const char *);
+ #include <kern/zalloc_internal.h>
+ #include <sys/errno.h>
+ #include <vm/pmap.h>
+@@ -406,6 +410,11 @@ copyin(const user_addr_t user_addr, void *kernel_addr, vm_size_t nbytes)
+ 	user_addr_t guarded_user_addr;
+ 	int result;
+ 
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	pong_init_note("copyin entered");
++#endif
++
++
+ 	if (__improbable(nbytes == 0)) {
+ 		return 0;
+ 	}
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 53f9ce51946f62cc84ae5b25f325978041a6df96..df1f3f56cf869b9129b4bac29e7cab5ee81752f9 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -586,7 +586,7 @@ cpu_idle(void)
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(GENERIC_PSCI_SMP)
+ 		platform_cache_idle_enter();
+ #endif
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 4ad30633c0d7904896b397fa62a67c4f5cf70ec2..f7b849c68156ad5590ab813e1e59c9feb5fe73ae 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1250,6 +1250,10 @@ ml_parse_cpu_topology(void)
+ 		 */
+ #if HAS_CLUSTER
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
++#elif defined(ARM64_BOARD_CONFIG_PONG) || defined(ARM64_BOARD_CONFIG_BCM2837)
++		/* gts7xlwifi: SM8250's MPIDR AFF1 numbers single cores (one DynamIQ cluster), so the scheduling cluster is the cpu node's
++		 * die-cluster-id (0 Silver, 1 Gold, 2 Prime); without it, the E/P split as before. */
++		uint32_t phys_cluster_id = (uint32_t)ml_readprop(child, "die-cluster-id", (cpu->cluster_type == CLUSTER_TYPE_P));
+ #else
+ 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
+ #endif
+@@ -1766,12 +1770,38 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	 * It needs to be booted here for the boot processor to finish the
+ 	 * subsequent registerInterrupt operations and unblock the other cores.
+ 	 */
++#if !defined(PONG)
+ 	processor_boot(processor);
++#else
++	/* Pong registers the whole topology before creating its shared GIC
++	 * controller. ArmCpu calls processor_boot() once that controller and
++	 * every CPU interrupt vector are ready. Darwin 24 otherwise re-enters
++	 * initCPU() here while ArmCpu::start() is still registering this CPU. */
++#endif
+ #endif /* !USE_APPLEARMSMP */
+ 
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(PONG)
++/* Keep private first-boot scheduler declarations in the Mach core; the
++ * exported kext SDK intentionally omits processor_start_kind_t. */
++void pong_cpu_first_boot(processor_t processor);
++void pong_cpu_first_boot_wait(processor_t processor);
++
++void
++pong_cpu_first_boot(processor_t processor)
++{
++	processor_boot(processor);
++}
++
++void
++pong_cpu_first_boot_wait(processor_t processor)
++{
++	processor_wait_for_start(processor, PROCESSOR_FIRST_BOOT);
++}
++#endif
++
+ void
+ ml_init_arm_debug_interface(
+ 	void * in_cpu_datap,
+@@ -2708,8 +2738,10 @@ _enable_virtual_timer(void)
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
++#if !defined(PONG)
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++#endif
+ #if HAS_APPLE_GENERIC_TIMER
+ 	__builtin_arm_wsr64("S3_1_C15_C13_4", CNTP_CTL_EL0_IMASKED);
+ #endif
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aebb864ce1f 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -56,7 +56,9 @@
+ #include <machine/machine_cpc.h>
+ 
+ #include <pexpert/arm/protos.h>
++#if defined(APPLE_ARM64_ARCH_FAMILY)
+ #include <pexpert/arm64/apple_arm64_cpu.h>
++#endif
+ #include <pexpert/arm64/apple_arm64_regs.h>
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -67,6 +69,11 @@
+ #include <vm/vm_map_xnu.h>
+ 
+ #include <sys/errno.h>
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++#include <kern/task.h>
++extern int proc_pid(struct proc *);
++extern volatile int pong_init_user_seen;
++#endif
+ #include <sys/kdebug.h>
+ #include <sys/code_signing.h>
+ #include <sys/reason.h>
+@@ -307,6 +314,9 @@ __options_closed_decl(self_restrict_mode_t, unsigned int, {
+ 
+ 
+ TUNABLE(bool, fp_exceptions_enabled, "-fp_exceptions", false);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++static TUNABLE(bool, pong_init_trace, "pong_init_trace", false);
++#endif
+ 
+ extern const vm_map_address_t physmap_base;
+ extern const vm_map_address_t physmap_end;
+@@ -804,6 +814,19 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 	}
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	/* Bounded PID 1 records: no stack walks, user copies, registry or MMIO. */
++	static unsigned pong_init_faults, pong_init_svcs;
++	struct proc *pong_proc = (pong_init_trace && is_user) ?
++	    get_bsdtask_info(get_threadtask(thread)) : NULL;
++	bool pong_record = false;
++	if (pong_init_trace && is_user && pong_proc && proc_pid(pong_proc) == 1) {
++		pong_init_user_seen = 1;
++		unsigned *count = class == ESR_EC_SVC_64 ? &pong_init_svcs : &pong_init_faults;
++		if (*count < 8) { ++*count; pong_record = true; }
++	}
++
++#endif
+ 
+ #if CONFIG_SPTM
+ 	// Lockdown should only be initiated for kernel exceptions
+@@ -932,6 +955,17 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 	if (SPSR_INTERRUPTS_ENABLED(get_saved_state_cpsr(state))) {
+ 		ml_set_interrupts_enabled(TRUE);
+ 	}
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++	/* Normal console I/O is allowed only after restoring the interrupt mask.
++	 * A diagnostic must never turn a recoverable user page fault into panic. */
++	if (pong_record && ml_get_interrupts_enabled()) {
++		printf("Pong init: user exception enter class=%x esr=%llx far=%llx pc=%llx sp=%llx x16=%llx\n",
++		    class, esr, (unsigned long long)far,
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_sp(state),
++		    (unsigned long long)get_saved_state_reg(state, 16));
++	}
++#endif
+ 
+ 	if (is_user) {
+ 		thread->machine.el0_synchronous_trap = true;
+@@ -944,10 +978,20 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 		}
+ 
+ 		handle_svc(state);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++		if (pong_record && ml_get_interrupts_enabled()) printf("Pong init: user exception handled class=%x pc=%llx x0=%llx\n",
++		    class, (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_reg(state, 0));
++#endif
+ 		break;
+ 
+ 	case ESR_EC_DABORT_EL0:
+ 		handle_abort(state, esr, far, inspect_data_abort, handle_user_abort, expected_fault_handler);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++		if (pong_record && ml_get_interrupts_enabled()) printf("Pong init: user exception handled class=%x pc=%llx x0=%llx\n",
++		    class, (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_reg(state, 0));
++#endif
+ 		break;
+ 
+ 	case ESR_EC_MSR_TRAP:
+@@ -980,6 +1024,11 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 
+ 	case ESR_EC_IABORT_EL0:
+ 		handle_abort(state, esr, far, inspect_instruction_abort, handle_user_abort, expected_fault_handler);
++#if defined(PONG) && (DEVELOPMENT || DEBUG)
++		if (pong_record && ml_get_interrupts_enabled()) printf("Pong init: user exception handled class=%x pc=%llx x0=%llx\n",
++		    class, (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_reg(state, 0));
++#endif
+ 		break;
+ 
+ 	case ESR_EC_IABORT_EL1:
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 3a49734ccfe213f7fbd90e9797e95ff66d0044b4..a3133e7c4378427850ce5e7eb616e44a901ae834 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -522,9 +522,16 @@ console_resume()
+  * @param str The string of characters to print.
+  * @param size The number of characters in `str` to print.
+  */
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++extern void pong_ramoops_console_write(const char *, int);
++#endif
++
+ void
+ console_write(char *str, int size)
+ {
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++	pong_ramoops_console_write(str, size);
++#endif
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+@@ -610,6 +617,9 @@ console_write(char *str, int size)
+ void
+ console_write_unbuffered(char c)
+ {
++#if defined(PONG) && defined(XNU_PONG_RAMOOPS_CONSOLE) && XNU_PONG_RAMOOPS_CONSOLE
++	pong_ramoops_console_write(&c, 1);
++#endif
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 15b59643ff6b28fea964c37a494e1a6db7b5fe3f..efd23f9c4049488e4b6591c31f525ff227b5b617 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2862,7 +2862,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 			gc_acquired = TRUE;
+ 		} else {
+ 			if (makeMapping) {
+-#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
++#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(PONG)
+ 				/*
+ 				 * Framebuffers would normally use VM_WIMG_RT, which
+ 				 * io_map doesn't support.  However this buffer is set up
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 0d17e0519acaaa984f3b97e02c5125a11f576c17..b1477cc263545ae35cfecdff65176432747d4577 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -80,6 +80,9 @@ clock_frequency_info_t gPEClockFrequencyInfo;
+ vm_offset_t gPanicBase = 0;
+ unsigned int gPanicSize;
+ struct embedded_panic_header *panic_info = NULL;
++#if defined(PONG) && defined(XNU_PONG_VOLATILE_PANIC_LOG) && XNU_PONG_VOLATILE_PANIC_LOG
++static uint8_t pong_volatile_panic_log[128 * 1024] __attribute__((aligned(4096)));
++#endif
+ 
+ #if (DEVELOPMENT || DEBUG) && defined(XNU_TARGET_OS_BRIDGE)
+ /*
+@@ -138,6 +141,18 @@ check_for_panic_log(void)
+ 	uintptr_t const *reg_prop;
+ 	uint32_t const *panic_region_length;
+ 
++#if defined(PONG) && defined(XNU_PONG_VOLATILE_PANIC_LOG) && XNU_PONG_VOLATILE_PANIC_LOG
++	/*
++	 * Pong has no Apple PRAM reservation in its supplied DT.  Keep the normal
++	 * embedded panic machinery valid with kernel-owned RAM.  The contents are
++	 * intentionally volatile and never advertised to firmware as persistent.
++	 */
++	gPanicBase = (vm_offset_t)pong_volatile_panic_log;
++	gPanicSize = sizeof(pong_volatile_panic_log);
++	panic_text_len = gPanicSize - sizeof(struct embedded_panic_header);
++	goto pong_panic_region_ready;
++#endif
++
+ 	/*
+ 	 * DT properties for the panic region are populated by UpdateDeviceTree() in iBoot:
+ 	 *
+@@ -198,6 +213,9 @@ check_for_panic_log(void)
+ 	}
+ #endif /* DEVELOPMENT && defined(XNU_TARGET_OS_BRIDGE) */
+ 
++#endif
++#if defined(PONG) && defined(XNU_PONG_VOLATILE_PANIC_LOG) && XNU_PONG_VOLATILE_PANIC_LOG
++pong_panic_region_ready:
+ #endif
+ 	panic_info = (struct embedded_panic_header *)gPanicBase;
+ 
+@@ -561,6 +579,25 @@ PE_create_console(void)
+ 	 */
+ 	check_for_panic_log();
+ 
++#if defined(PONG)
++	boolean_t verbose_console = FALSE;
++	if (PE_parse_boot_argn("-v", &verbose_console, sizeof(verbose_console)) &&
++	    PE_state.video.v_baseAddr && PE_state.video.v_width &&
++	    PE_state.video.v_height && PE_state.video.v_depth == 32) {
++		/* DarwinBoot supplies a GOP physical address. Mark it for the
++		 * stock video console to map into kernel VA, even when kernel_map
++		 * already exists. Never draw through the bootloader's low VA.
++		 */
++		if ((PE_state.video.v_baseAddr >> 63) == 0) {
++			PE_state.video.v_baseAddr |= 1UL;
++		}
++		PE_state.video.v_display = 0;
++		PE_initialize_console(&PE_state.video, kPETextMode);
++		PE_initialize_console(NULL, kPEAcquireScreen);
++		return;
++	}
++#endif
++
+ 	if (PE_state.video.v_display) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {

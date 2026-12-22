@@ -166,25 +166,25 @@ struct pong_msg_trace_slot {
 
 static struct pong_msg_trace_slot pong_msg_slots[PONG_MSG_TRACE_MAX_SLOTS];
 
+/* The trace prints ipc_object_type_t values. They are not the legacy IKOT_* numbers older kernels printed. */
 static const char *
 pong_kobject_type_name(uint16_t type)
 {
 	switch (type) {
-	case 1:  return "thread_ctrl";
-	case 2:  return "task_ctrl";
-	case 3:  return "host";
-	case 4:  return "host_priv";
-	case 8:  return "timer";
-	case 20: return "task_name";
-	case 23: return "semaphore";
-	case 25: return "clock";
-	case 27: return "iokit_ident";
-	case 28: return "named_entry";
-	case 29: return "iokit_conn";
-	case 30: return "iokit_obj";
-	case 34: return "fileport";
-	case 43: return "eventlink";
-	case 44: return "task_inspect";
+	case IKOT_THREAD_CONTROL: return "thread_ctrl";
+	case IKOT_TASK_CONTROL: return "task_ctrl";
+	case IKOT_HOST: return "host";
+	case IKOT_HOST_PRIV: return "host_priv";
+	case IKOT_TASK_NAME: return "task_name";
+	case IKOT_SEMAPHORE: return "semaphore";
+	case IKOT_CLOCK: return "clock";
+	case IKOT_IOKIT_IDENT: return "iokit_ident";
+	case IKOT_NAMED_ENTRY: return "named_entry";
+	case IKOT_IOKIT_CONNECT: return "iokit_conn";
+	case IKOT_IOKIT_OBJECT: return "iokit_obj";
+	case IKOT_FILEPORT: return "fileport";
+	case IKOT_EVENTLINK: return "eventlink";
+	case IKOT_TASK_INSPECT: return "task_inspect";
 	default: return "kobj";
 	}
 }
@@ -248,7 +248,7 @@ pong_msg_trace_send(thread_t th, mach_msg_header_t *hdr, ipc_port_t port)
 
 	if (ip_is_kobject(port)) {
 		s->is_kobject = 1;
-		s->kobject_type = (uint16_t)ip_kotype(port);
+		s->kobject_type = (uint16_t)ip_type(port);
 		s->dst_pid = 0;
 		s->dst_comm[0] = '\0';
 	} else {
@@ -266,7 +266,7 @@ pong_msg_trace_send(thread_t th, mach_msg_header_t *hdr, ipc_port_t port)
 					strlcpy(s->dst_comm, proc_name_address(dst_bsd), sizeof(s->dst_comm));
 				}
 			}
-		} else if (port->ip_specialreply) {
+		} else if (ip_is_special_reply_port(port)) {
 			s->dst_pid = port->ip_pid;
 			strlcpy(s->dst_comm, "srp", sizeof(s->dst_comm));
 		} else if (ip_in_transit(port)) {
@@ -281,7 +281,7 @@ pong_msg_trace_send(thread_t th, mach_msg_header_t *hdr, ipc_port_t port)
 				hops++;
 				if (ip_is_kobject(dest)) {
 					s->is_kobject = 1;
-					s->kobject_type = (uint16_t)ip_kotype(dest);
+					s->kobject_type = (uint16_t)ip_type(dest);
 					s->dst_pid = 0;
 					strlcpy(s->dst_comm, "kobj", sizeof(s->dst_comm));
 					ip_mq_unlock(dest);
@@ -301,7 +301,7 @@ pong_msg_trace_send(thread_t th, mach_msg_header_t *hdr, ipc_port_t port)
 					ip_mq_unlock(dest);
 					break;
 				}
-				if (dest->ip_specialreply) {
+				if (ip_is_special_reply_port(dest)) {
 					s->dst_pid = dest->ip_pid;
 					strlcpy(s->dst_comm, "srp", sizeof(s->dst_comm));
 					ip_mq_unlock(dest);
@@ -488,11 +488,11 @@ pong_dump_task_threads_pmsg(task_t task, const char *comm, int pid, uint32_t sna
 			ipc_object_t rcv_obj = cur_th->ith_object;
 			mach_port_name_t rcv_name = cur_th->ith_receiver_name;
 			if (IPC_OBJECT_VALID(rcv_obj) && (th_state & 0x01 /* TH_WAIT */)) {
-				unsigned int otype = io_otype(rcv_obj);
-				if (otype == IOT_PORT) {
+				ipc_object_type_t otype = io_type(rcv_obj);
+				if (io_is_any_port_type(otype)) {
 					ipc_port_t rport = ip_object_to_port(rcv_obj);
 					const char *ptype = "PORT";
-					if (rport->ip_specialreply) {
+					if (ip_is_special_reply_port(rport)) {
 						ptype = "SRP";
 					} else if (ip_is_reply_port(rport)) {
 						ptype = "RP";
@@ -504,9 +504,10 @@ pong_dump_task_threads_pmsg(task_t task, const char *comm, int pid, uint32_t sna
 						ipc_port_t inh_port = rport->ip_sync_inheritor_port;
 						if (inh_port != IP_NULL && IP_VALID(inh_port) && ip_active(inh_port)) {
 							if (ip_is_kobject(inh_port)) {
-								snprintf(link_buf, sizeof(link_buf), "PORT(kobj:%u)", ip_kotype(inh_port));
+								snprintf(link_buf, sizeof(link_buf), "PORT(kobj:%u)", ip_type(inh_port));
 							} else if (ip_in_a_space(inh_port)) {
-								void *inh_raw = ip_get_receiver_ptr_noauth(inh_port);
+								/* ip_get_receiver() asserts the port lock, which is not held here: raw read, as ip_in_space_noauth() */
+								void *inh_raw = ptrauth_strip(*(void **)&inh_port->ip_receiver, ptrauth_key_process_independent_data);
 								ipc_space_t inh_sp = (ipc_space_t)inh_raw;
 								if (inh_sp && inh_sp->is_task) {
 									void *inh_bsd = get_bsdtask_info(inh_sp->is_task);
@@ -542,7 +543,7 @@ pong_dump_task_threads_pmsg(task_t task, const char *comm, int pid, uint32_t sna
 					if (wn > 0) {
 						pong_ramoops_diagnostic_write(wline, wn < (int)sizeof(wline) ? wn : (int)sizeof(wline) - 1);
 					}
-				} else if (otype == IOT_PORT_SET) {
+				} else {
 					char wline[192];
 					int wn = snprintf(wline, sizeof(wline),
 					    "[PONG_WAIT] %s[%d] th#%u rcv_port=0x%llx name=0x%x type=PSET link=NONE\n",
