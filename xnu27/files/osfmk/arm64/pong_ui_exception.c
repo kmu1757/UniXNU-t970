@@ -243,7 +243,7 @@ pong_msg_trace_send(thread_t th, mach_msg_header_t *hdr, ipc_port_t port)
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	s->timestamp_ms = (uint32_t)(now_ns / 1000000ULL);
 
-	s->has_reply = (hdr->msgh_local_port != MACH_PORT_NULL && MACH_PORT_VALID(hdr->msgh_local_port)) ? 1 : 0;
+	s->has_reply = IP_VALID(hdr->msgh_local_port) ? 1 : 0;
 	s->is_transit = 0;
 
 	if (ip_is_kobject(port)) {

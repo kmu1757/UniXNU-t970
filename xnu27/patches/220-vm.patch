@@ -1,5 +1,5 @@
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..b28e062ceac8858ecc6f5fd4af1aedb6203b8ab3 100644
+index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..19ae8a617f165b86a592f18649c5906d60f48ba3 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
 @@ -1398,11 +1398,11 @@ volatile dev_t native_owner_cache_carrier_file_device = NODEV;
@@ -89,12 +89,12 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..b28e062ceac8858ecc6f5fd4af1aedb6
 +		return FALSE;
 +	}
 +	if (!(vfs_flags(root_mount) & MNT_RDONLY) && rootful != 1) {
-+		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: root_mount not ro (flags=0x%x)\n",
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: root_mount not ro (flags=0x%llx)\n",
 +		    vfs_flags(root_mount)));
 +		return FALSE;
 +	}
 +	if (!(vfs_flags(cache_mount) & MNT_RDONLY)) {
-+		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: cache_mount not ro (flags=0x%x)\n",
++		SHARED_REGION_TRACE_ERROR(("pong_owner_cache: cache_mount not ro (flags=0x%llx)\n",
 +		    vfs_flags(cache_mount)));
 +		return FALSE;
 +	}
