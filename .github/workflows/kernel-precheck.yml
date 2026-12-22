@@ -71,10 +71,7 @@ jobs:
       - name: tools
         run: |
           set -euo pipefail
-          needed=()
-          command -v dtc >/dev/null 2>&1 || needed+=(dtc)
-          command -v ccache >/dev/null 2>&1 || needed+=(ccache)
-          [ ${#needed[@]} -eq 0 ] || brew install "${needed[@]}"
+          bash device/scripts/ci-tools.sh dtc ccache
           ok=1
           for t in dtc ccache cmake ninja make unifdef python3; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
