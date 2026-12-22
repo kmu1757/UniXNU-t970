@@ -15,6 +15,12 @@
 #define __ARM_DEBUG__ 7
 #define __ARM64_PMAP_SUBPAGE_L1__ 1
 
+#ifndef ASSEMBLER
+/* Apple CPMU registers are implementation defined; counters stay off and
+ * this only sizes the per-CPU counter state. */
+#define CPMU_PMC_COUNT 10
+#endif
+
 /* Native PAC is an architecture/profile decision, never an arm64 boot-arg.
  * Enable only after every enabled CPU and EL2 access satisfy the upstream
  * arm64e requirements. Current22H374 remains arm64 with this flag unset. */
