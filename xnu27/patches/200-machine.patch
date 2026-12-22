@@ -35,6 +35,40 @@ index 370e3749450c949ffc35bbdf264b21bc35ae10ec..377978d6748c105a7676c588a8dd7dfd
  
  .PHONY: do_build_compile_commands_json
  
+diff --git a/makedefs/MakeInc.rule b/makedefs/MakeInc.rule
+index fa1e83395902796a3611f85a034897e05230888b..85f9ade64705f1a5705d01d448a1a2f7b572b7c0 100644
+--- a/makedefs/MakeInc.rule
++++ b/makedefs/MakeInc.rule
+@@ -510,7 +510,10 @@ do_exporthdrs_md: $(EXPORT_MD_GEN_INC_FILES)  $(EXPORT_MD_INC_FILES) | $(EXP_MD_
+ #
+ 
+ S_RULE_0=@$(LOG_AS) "$@"
+-S_RULE_1A=$(_v)$(S_KCC) -c $(SFLAGS) -MD -MF $(@:o=d) -MJ $(@:o=o.json) -MP $($@_SFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
++# ccache never caches a compile that writes a compilation database entry.
++COMPILE_COMMANDS_FLAGS=$(if $(filter 1,$(BUILD_COMPILE_COMMANDS)),-MJ $(@:o=o.json))
++
++S_RULE_1A=$(_v)$(S_KCC) -c $(SFLAGS) -MD -MF $(@:o=d) $(COMPILE_COMMANDS_FLAGS) -MP $($@_SFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
+ S_RULE_1B=$(<F)
+ S_RULE_2=
+ 
+@@ -518,7 +521,7 @@ S_RULE_2=
+ # Compilation rules to generate .o from .c for normal files
+ #
+ C_RULE_0=@$(LOG_CC) "$@"
+-C_RULE_1A=$(_v)$(KCC) -c $(filter-out $($@_CFLAGS_RM), $(CFLAGS) $(CWARNFLAGS)) -MD -MF $(@:o=d) -MJ $(@:o=o.json) -MP $($@_CFLAGS_ADD) $($@_CWARNFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
++C_RULE_1A=$(_v)$(KCC) -c $(filter-out $($@_CFLAGS_RM), $(CFLAGS) $(CWARNFLAGS)) -MD -MF $(@:o=d) $(COMPILE_COMMANDS_FLAGS) -MP $($@_CFLAGS_ADD) $($@_CWARNFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
+ C_RULE_1B=$(<F)
+ C_RULE_2=
+ C_RULE_3=
+@@ -540,7 +543,7 @@ C_RULE_4_D=$(C_RULE_4)
+ #   The config tool slickly changes the last source filename char to 'o'
+ #   for the object filename.
+ P_RULE_0=@$(LOG_CXX) "$@"
+-P_RULE_1A=$(_v)$(KC++) -o $@ -c $(CXXFLAGS) $(filter-out $($@_CFLAGS_RM), $(CFLAGS) $(CXXWARNFLAGS)) -MD -MF $(@:o=d) -MJ $(@:o=o.json) -MP $($@_CFLAGS_ADD) $($@_CXXWARNFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
++P_RULE_1A=$(_v)$(KC++) -o $@ -c $(CXXFLAGS) $(filter-out $($@_CFLAGS_RM), $(CFLAGS) $(CXXWARNFLAGS)) -MD -MF $(@:o=d) $(COMPILE_COMMANDS_FLAGS) -MP $($@_CFLAGS_ADD) $($@_CXXWARNFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
+ P_RULE_1B=$(<F)
+ P_RULE_2=
+ 
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 index 51fdc9d3fcd35a77080eb478cb8592baaa57ea90..a551fdc78b718de3b562ea1a965c43ba969a2575 100644
 --- a/osfmk/arm64/proc_reg.h
