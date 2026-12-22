@@ -58,8 +58,14 @@ jobs:
         run: |
           set -euo pipefail
           needed=()
-          for t in ccache cmake ninja unifdef; do command -v "$t" >/dev/null || needed+=("$t"); done
-          command -v rg >/dev/null || needed+=(ripgrep)
+          for t in cmake ninja unifdef; do command -v "$t" >/dev/null || needed+=("$t"); done
+          # Not from Homebrew: it has no Intel bottles for macOS 26 and compiles ccache's dependencies for over 20 minutes.
+          v=4.14.4
+          curl -fsSL --retry 3 -o ccache.tar.gz "https://github.com/ccache/ccache/releases/download/v$v/ccache-$v-darwin.tar.gz"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  ccache.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/ccache"; tar xzf ccache.tar.gz -C "$RUNNER_TEMP/ccache" --strip-components 1
+          "$RUNNER_TEMP/ccache/ccache" --version | head -n 1
+          echo "$RUNNER_TEMP/ccache" >> "$GITHUB_PATH"
           # Only the driver archives need these.
           if [ "$STAGE" = full ]; then
             command -v dtc >/dev/null || needed+=(dtc)
