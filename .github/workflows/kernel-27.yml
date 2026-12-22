@@ -89,6 +89,8 @@ jobs:
             ccache-xnu27-${{ runner.os }}-${{ steps.stage.outputs.name }}-
             ccache-xnu27-${{ runner.os }}-
       - name: build
+        # Stage tree has no driver archives, so its link always fails; the result step decides.
+        continue-on-error: ${{ steps.stage.outputs.name == 'tree' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MAKEFLAGS: k
@@ -104,6 +106,7 @@ jobs:
           # Save the cache only when it gained something worth a slot.
           misses=$(ccache --print-stats 2>/dev/null | awk '$1 == "cache_miss" {print $2}' || true)
           [ "${misses:-0}" -lt 300 ] || echo "save_cache=1" >> "$GITHUB_OUTPUT"
+          ccache -s || true
           touch build-27.log
           # GitHub runs this with bash -e: find fails when a step before the build stopped and x27/tree/build is missing.
           logs="build-27.log $(find x27/tree/build -name '*.log' 2>/dev/null | tr '\n' ' ' || true)"
@@ -116,6 +119,23 @@ jobs:
             xcrun nm "$kernel" > kernel/symbols.txt || true
             ls -l kernel; shasum -a 256 "$kernel"
           fi
+          # Stage tree passes when everything compiled and the link lacks only what the driver archives define.
+          linked=0
+          if [ "${{ steps.stage.outputs.name }}" = tree ]; then
+            export LC_ALL=C
+            found=$(printf '%s' "$found" | grep -vE '^Undefined symbols for|: error: linker command failed' || true)
+            mkdir -p kernel
+            awk '/^Undefined symbols/ {on=1} /symbol\(s\) not found/ {on=0} on && /^  "/ {split($0, a, "\""); print a[2]}' \
+              build-27.log | sort -u > kernel/undefined.txt
+            extra=$(comm -23 kernel/undefined.txt device/xnu27/tree_undefined.txt | sed 's/^/error: undefined, not a driver name: /')
+            # A link that lacks names need not report names defined twice.
+            objects=x27/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_PONG
+            (cd $objects && xargs xcrun nm -gUm < link.filelist) | awk '/ external / && !/ weak / {print $NF}' | sort > kernel/defined.txt || true
+            twice=$(uniq -d kernel/defined.txt | sed 's/^/error: defined twice: /')
+            found=$(printf '%s\n%s\n%s' "$found" "$extra" "$twice" | grep . || true)
+            echo "link lacks $(wc -l < kernel/undefined.txt) names; objects define $(wc -l < kernel/defined.txt)"
+            if [ -s kernel/undefined.txt ] && [ -s kernel/defined.txt ]; then linked=1; fi
+          fi
           n=$(printf '%s' "$found" | grep -c . || true)
           if [ "$n" -gt 0 ]; then
             printf '%s\n' "$found"
@@ -125,7 +145,7 @@ jobs:
             echo "### kernel-27 ${{ steps.stage.outputs.name }}: ${n} error line(s), kernel $([ -f "$kernel" ] && echo built || echo missing)"
             echo '```'; printf '%s\n' "$found" | head -n 200 || true; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          [ "$n" -eq 0 ] && [ -f "$kernel" ]
+          [ "$n" -eq 0 ] && { [ -f "$kernel" ] || [ "$linked" = 1 ]; }
       - name: save ccache
         if: ${{ !cancelled() && steps.result.outputs.save_cache == '1' }}
         uses: actions/cache/save@v4

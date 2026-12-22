@@ -12,6 +12,7 @@ has booted. The 18.7 build on `main` does not use this directory.
 | `groups.toml` | which group owns which file, and which groups each stage needs |
 | `configs/<stage>_defconfig` | build switches of a stage |
 | `STAGE` | the stage CI builds: `base`, `tree` or `full` |
+| `tree_undefined.txt` | the names stage `tree` may lack at its link; the driver archives define them |
 | `pins.toml` | source tags and commits |
 | `scripts/` | replacements for shared build scripts, only where 12377 needs a difference |
 
