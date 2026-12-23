@@ -22,7 +22,7 @@ has booted. The 18.7 build on `main` does not use this directory.
     python xnu27/export.py 220-vm               # write one group from the work tree
     python xnu27/build.py --work <dir>          # macOS only; --prepare-only works anywhere with symlinks
     python xnu27/link_kexts.py --kernel <CI kernel> --prelinked <22H374 kernelcache>  # local only: kext names it lacks
-    python xnu27/readback.py --kernel <CI kernel>  # drivers, classes, PAC instructions, kalloc index, slide
+    python xnu27/readback.py --kernel <CI kernel>  # drivers, classes, PAC instructions, kalloc index, slide, 27 requests
     python xnu27/test_ufs_extents.py            # root parser against good, truncated and corrupted extent tables
     python xnu27/test_exec_abi.py --xnu <patched tree>  # exec, posix_spawn, shared region answer, sysctls: 18.7 and 27
     python xnu27/test_fb_swap.py                # display requests of 18.7 and 27

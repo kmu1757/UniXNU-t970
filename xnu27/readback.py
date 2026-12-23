@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Read a CI-built kernel back: what stage `full` must contain, looked up in the file and not in the build log.
 
-  readback.py --kernel <mach.development.pong>
+  readback.py --kernel <mach.development.pong> [--control <the same of a commit before the 27 requests, up to 636eabe>]
 
 Items: no undefined name; the T970 entry points and classes; no pointer-authentication instruction outside the hint
 space (each one is an undefined instruction on this CPU); kalloc.c reads the __macho_list index of the native
-prelink; vm_shared_region_slide_part_v5() stores rebased pointers that carry the authentication bit.
+prelink; vm_shared_region_slide_part_v5() stores rebased pointers that carry the authentication bit; the code for the
+27 user space is there (USER27), and the string that must never reach its dyld is not.
 
 The scanner is first run on a copy with one instruction of each kind planted in it. A stage `base` kernel is the
-control for the rest: it has to fail on the entry points, the classes and the slide.
+control for the rest: it has to fail on the entry points, the classes and the slide. With --control, every USER27 item
+must be missing from that older kernel, or the item proves nothing.
 Exit 0: every item passes. It says nothing about booting.
 """
 import argparse
@@ -48,6 +50,45 @@ def scan(words):
     return found
 
 
+SYSCTLS = ['_security_mac_lockdown_mode_state_public', '_security_mac_amfi_developer_mode_status',
+           '_security_mac_amfi_developer_mode_resolved', '_security_mac_sandbox_sentinel', '_kern_monotonicclock_usecs',
+           '_kern_monotonicclock_rate_usecs', '_kern_monotoniclock_offset_usecs']
+FB_CLIENT = '__ZN29IOMobileFramebufferUserClient14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatch' \
+            'P8OSObjectPv'
+SURFACE_TRAPS = '__ZN23IOSurfaceRootUserClient24getTargetAndTrapForIndexEPP9IOServicej'
+FP_OPS = {0x4E20D400, 0x4E60D400, 0x4E20CC00, 0x4E60CC00}  # fadd 4s and 2d, fmla 4s and 2d
+ROR13 = 0xCAC03400  # eor x?, x?, x?, ror #13: what PACGA stands for
+IS_27 = '_pong_user_is_27'
+USER27 = [  # (what, test); a KeyError is a function or table that is not there
+    ('arm64e programs are graded', lambda k: '_pong_accepts_arm64e' in k.calls('_ml_grade_binary')),
+    ('launchd drops the region of our init', lambda k: '_vm_shared_region_pivot' in k.calls('_exec_mach_imgact')),
+    ('ptrauth_disabled=1 for dyld', lambda k: b'ptrauth_disabled=1' in k.strings('_exec_add_apple_strings')),
+    ('spawn attributes of 0xf8 and 0x100', lambda k: {0xF8, 0x100, 0xC8} <= k.constants('_posix_spawn')),
+    # vm_shared_region_create() is inlined
+    ('shared region of 8 GiB in 27', lambda k: 0x200000000 in k.constants('_vm_shared_region_lookup')
+     and IS_27 in k.calls('_vm_shared_region_lookup')),
+    ('region layout beside ENOMEM', lambda k: 0x3000000000008 in k.constants('_shared_region_check_np')
+     and IS_27 in k.calls('_shared_region_check_np')),
+    (f'{len(SYSCTLS)} sysctls', lambda k: all('_sysctl_' + name in k.names for name in SYSCTLS)),
+    ('emulated instructions, 27 only', lambda k: IS_27 in k.calls('_handle_uncategorized') and
+     FP_OPS | {ROR13} <= {w & 0xFFE0FC00 for w in k.function('_handle_uncategorized')[1]}),
+    ('swap requests of 0x514 and 0x830', lambda k: {0x514, 0x830} <= k.constants(FB_CLIENT)),
+    ('surface attachments of both releases', lambda k: k.table('__ZL21kSurfaceAttachments18', 4) == (0x90, 0x30, 0x74, 18)
+     and k.table('__ZL21kSurfaceAttachments27', 4) == (0xA0, 0x34, 0x84, 22)),
+    ('10 surface traps, 13 in 27', lambda k: {10, 13} <= k.constants(SURFACE_TRAPS) and IS_27 in k.calls(SURFACE_TRAPS)),
+    ('timebase-hz, and 1/1 without it', lambda k: b'timebase-hz' in k.strings('_pe_identify_machine') and
+     k.table('_ml_timebase_scale_num', 1) == k.table('_ml_timebase_scale_den', 1) == (1,)),
+    ('idle tick in absolute time', lambda k: '_nanoseconds_to_absolutetime' in k.calls('__ZL16armcpuIdleNotifyPviPy')),
+]
+
+
+def has(kernel, test):
+    try:
+        return bool(test(kernel))
+    except KeyError:
+        return False
+
+
 class Kernel:
     def __init__(self, data):
         self.data, self.segments = data, macho(data)['segments']
@@ -83,6 +124,32 @@ class Kernel:
         start = self.names[name]
         return start, self.words(start, next(a for a in self.starts if a > start) - start)
 
+    def calls(self, name):
+        """Names a function branches to, tail calls included."""
+        start, words = self.function(name)
+        targets = {start + 4 * (i + (w & 0x1FFFFFF) - (w & 0x2000000)) for i, w in enumerate(words) if w & 0x7C000000 == 0x14000000}
+        return {n for n, address in self.names.items() if address in targets}
+
+    def constants(self, name):
+        """What the function puts together with movz + movk or compares with (cmp #imm). Not the bit masks of orr."""
+        found, registers = set(), {}
+        for w in self.function(name)[1]:
+            shift, value, rd = (w >> 21 & 3) * 16, w >> 5 & 0xFFFF, w & 31
+            if w & 0x7F800000 == 0x52800000:
+                registers[rd] = value << shift
+            elif w & 0x7F800000 == 0x72800000 and rd in registers:
+                registers[rd] = registers[rd] & ~(0xFFFF << shift) | value << shift
+            elif w & 0x7F80001F == 0x7100001F:
+                found.add((w >> 10 & 0xFFF) << (w >> 22 & 1) * 12)
+                continue
+            else:
+                continue
+            found.add(registers[rd])
+        return found
+
+    def table(self, name, count):
+        return struct.unpack_from(f'<{count}I', self.data, self.offset(self.names[name]))
+
     def strings(self, name):
         """What stands, up to a NUL, at each address the function forms with adrp + add."""
         start, words = self.function(name)
@@ -110,7 +177,9 @@ def slide_stores_signed(kernel):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--kernel', required=True, type=Path)
-    kernel = Kernel(parser.parse_args().kernel.read_bytes())
+    parser.add_argument('--control', type=Path)
+    args = parser.parse_args()
+    kernel = Kernel(args.kernel.read_bytes())
 
     code = array('I', kernel.code())
     planted = [plant for _, _, plant in PAC.values() if plant] + [0xD5182100]  # msr APIAKeyLo_EL1, x0
@@ -126,7 +195,13 @@ def main():
         (f'trapping PAC instructions in {len(code)} words', not any(found.values()), found),
         ('kalloc reads __macho_list', b'__macho_list' in kernel.strings('_kalloc_type_view_parse'), ''),
         ('slide_part_v5 stores authenticated pointers', slide_stores_signed(kernel), ''),
-    ]
+        ('dyld_hw_tpro is nowhere, ptrauth_disabled=1 is', b'dyld_hw_tpro' not in kernel.data and
+         b'\0ptrauth_disabled=1\0' in kernel.data, ''),
+    ] + [('27: ' + what, has(kernel, test), '') for what, test in USER27]
+    if args.control:
+        older = Kernel(args.control.read_bytes())
+        there = [what for what, test in USER27 if has(older, test)]
+        results.append((f'control lacks all {len(USER27)} of the 27 items', not there, there))
     for text, good, detail in results:
         print('PASS' if good else 'FAIL', text, detail or '')
     return 0 if all(good for _, good, _ in results) else 1
