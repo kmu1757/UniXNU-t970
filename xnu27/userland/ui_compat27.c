@@ -245,29 +245,30 @@ static void container_persona_policy(void)
  * without creating it, but the daemon's disk loader then aborts on ENOENT.
  * Let the matching executable's own platform class create and serialize
  * its empty initial registry. No plist schema, users, key material or
- * persona IDs are fabricated; existing registries are never replaced. */
-static void initialize_persona_manifest(void)
+ * persona IDs are fabricated; existing registries are never replaced.
+ * True only when this call published the registry. */
+static bool initialize_persona_manifest(void)
 {
     const char *path="/private/var/keybags/persona.kb";
     struct stat st;
-    if(geteuid()!=0 || lstat(path,&st)==0 || errno!=ENOENT)return;
+    if(geteuid()!=0 || lstat(path,&st)==0 || errno!=ENOENT)return false;
     if(lstat("/private/var/keybags",&st)!=0 || !S_ISDIR(st.st_mode) ||
-       st.st_uid!=0 || (st.st_mode&0077)){refused(P_MANIFEST,"/private/var/keybags is not a root-only directory");return;}
+       st.st_uid!=0 || (st.st_mode&0077)){refused(P_MANIFEST,"/private/var/keybags is not a root-only directory");return false;}
     Class cls=objc_lookUpClass("UMDPersonaManifest");
     SEL make=sel_registerName("manifest"),encode=sel_registerName("dataValue");
     if(!cls)refused(P_MANIFEST,"class not in this program");   /* at once: --init ends before report_skipped */
-    if(!hookable(P_MANIFEST,cls,"manifest",true,"@",0,""))return;
+    if(!hookable(P_MANIFEST,cls,"manifest",true,"@",0,""))return false;
     id manifest=((id(*)(id,SEL))objc_msgSend)((id)cls,make);
     if(!manifest)refused(P_MANIFEST,"no manifest object");
-    if(!manifest || !hookable(P_MANIFEST,object_getClass(manifest),"dataValue",false,"@",0,""))return;
+    if(!manifest || !hookable(P_MANIFEST,object_getClass(manifest),"dataValue",false,"@",0,""))return false;
     id data=((id(*)(id,SEL))objc_msgSend)(manifest,encode);
     CFIndex length=data && CFGetTypeID((CFTypeRef)data)==CFDataGetTypeID()?CFDataGetLength((CFDataRef)data):0;
-    if(length<=0 || length>4*1024*1024){refused(P_MANIFEST,"no usable registry data");return;}
+    if(length<=0 || length>4*1024*1024){refused(P_MANIFEST,"no usable registry data");return false;}
     /* Publish only a complete registry. A crash during the old direct
      * O_EXCL write left a truncated persona.kb that all later boots kept. */
     char temporary[]="/private/var/keybags/.persona.kb.pong.XXXXXX";
     int fd=mkstemp(temporary);
-    if(fd<0){refused(P_MANIFEST,"registry file not created");return;}
+    if(fd<0){refused(P_MANIFEST,"registry file not created");return false;}
     (void)fcntl(fd,F_SETFD,FD_CLOEXEC);
     const UInt8 *bytes=CFDataGetBytePtr((CFDataRef)data);
     size_t written=0;
@@ -299,6 +300,7 @@ static void initialize_persona_manifest(void)
         }
         fprintf(stderr,"Pong UI27: serialized the initial persona registry (%ld bytes)\n",(long)length);
     }
+    return published;
 }
 
 /* ---- code patches in the shared cache (backboardd) ---- */
@@ -1074,8 +1076,9 @@ static void backboard_container(void)
     installed(P_CONTAINER);
 }
 
-__attribute__((constructor)) static void pong_ui27_start(void)
+__attribute__((constructor)) static void pong_ui27_start(int argc,char **argv,char **envp)
 {
+    (void)argc;
     const char *name=getprogname();
     if(!name)return;
     (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
@@ -1083,6 +1086,17 @@ __attribute__((constructor)) static void pong_ui27_start(void)
     char build[32]={0};size_t length=sizeof(build)-1;
     (void)sysctlbyname("kern.osversion",build,&length,NULL,0);
     fprintf(stderr,"Pong iPadOS27 adapter: %s (made for 24C101, running %s)\n",name,build);
+    /* usermanagerd's main calls os_log_set_client_type, which traps once the process has made a thread or
+     * logged: no dispatch here, and a clean start after the classes that wrote the registry may have done either.
+     * Only one restart: the registry exists then. */
+    if(!strcmp(name,"usermanagerd")) {
+        char self[PATH_MAX];uint32_t size=sizeof(self);
+        if(initialize_persona_manifest() && _NSGetExecutablePath(self,&size)==0) {
+            execve(self,argv,envp);
+            fprintf(stderr,"Pong UI27: usermanagerd restart failed errno=%d\n",errno);
+        }
+        return;
+    }
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),NULL,report_skipped);
     if(!strcmp(name,"wifid")) {
         if(snapshot)pong_boot_snapshot_start(name);
@@ -1091,7 +1105,6 @@ __attribute__((constructor)) static void pong_ui27_start(void)
     if(!strcmp(name,"PowerUIAgent")){want(P_POWERUI);_dyld_register_func_for_add_image(powerui_image);return;}
     if(!strcmp(name,"SBRendererService")){want(P_CI);_dyld_register_func_for_add_image(poster_ci_image);return;}
     if(!strcmp(name,"contextstored")){want(P_MOTION);_dyld_register_func_for_add_image(context_motion_image);return;}
-    if(!strcmp(name,"usermanagerd")){initialize_persona_manifest();return;}
     // Keep SpringBoard/compositor adapters out of the poster renderer.
     // Only its native storage path and single-user identity are adapted.
     if(!strcmp(name,"PosterBoard")) {
