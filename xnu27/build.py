@@ -68,6 +68,16 @@ def idle_tick_in_timebase(script):
     script.write_bytes(text.replace(old, new).encode())
 
 
+def wifi_27(script):
+    """build-t970-ath11k-link.py: the 27 requests of en0 (t970_wifi_27_edits.py) after the driver edits both builds share."""
+    old = "NET_EDITS = NET_EDITS + REJOIN_EDITS\n"
+    new = "from t970_wifi_27_edits import WIFI27_EDITS   # noqa: E402\nNET_EDITS = NET_EDITS + REJOIN_EDITS + WIFI27_EDITS\n"
+    text = script.read_bytes().decode()
+    if text.count(old) != 1:
+        raise SystemExit(f'refusing: {script.name} no longer has the NET_EDITS line that xnu27 replaces')
+    script.write_bytes(text.replace(old, new).encode())
+
+
 def link(source, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
@@ -139,6 +149,7 @@ def main():
             shutil.copy2(script, overlay / 'scripts' / script.name)
             print(f'scripts/{script.name} replaced by the xnu27 copy')
     idle_tick_in_timebase(overlay / 'scripts/patch_armcpu_t970.py')
+    wifi_27(overlay / 'scripts/build-t970-ath11k-link.py')
     for source in pins['source']:
         fetch(source, tree / 'refer' / source['name'])
         # The driver builders look for their sources here (pong_native_inputs.py, pong_paths.py).

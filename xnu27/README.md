@@ -27,6 +27,7 @@ has booted. The 18.7 build on `main` does not use this directory.
     python xnu27/test_exec_abi.py --xnu <patched tree>  # exec, posix_spawn, shared region answer, sysctls: 18.7 and 27
     python xnu27/test_fb_swap.py                # display requests of 18.7 and 27
     python xnu27/test_surface_abi.py            # surface requests of 18.7 and 27
+    python xnu27/test_wifi_abi.py               # Wi-Fi requests of 18.7 and 27; needs the drivers/PongWifi submodule
     python xnu27/test_cpu27.py <patched tree>   # emulated instructions and the timebase; needs clang 18, numpy, unicorn 2
 
 One kernel serves both user spaces. A request is told by its size where 18.7 and 27 send different ones, and any other

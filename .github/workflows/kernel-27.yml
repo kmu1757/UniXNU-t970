@@ -54,6 +54,7 @@ jobs:
           python3 -B device/xnu27/test_ufs_extents.py
           python3 -B device/xnu27/test_fb_swap.py
           python3 -B device/xnu27/test_surface_abi.py
+          python3 -B device/xnu27/test_wifi_abi.py
           echo "name=$(cat device/xnu27/STAGE)" >> "$GITHUB_OUTPUT"
       - name: tools
         env:
