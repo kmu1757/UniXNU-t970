@@ -135,6 +135,7 @@ def build(tmp, name, text, suffix, march):
 class Cpu:
     def __init__(self, model, image):
         self.uc = uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        uc.ctl_set_tcg_buffer_size(1 << 25)     # the default reserves 1 GB per emulator
         uc.ctl_set_cpu_model(model)
         for base in (CODE, DATA, STACK):
             uc.mem_map(base, SIZE, UC_PROT_ALL)
@@ -473,7 +474,7 @@ TIMEBASE = r'''
 #define __probable(x) (x)
 #define SECURITY_READ_ONLY_LATE(t) t
 typedef int DTEntry;
-enum { kSuccess = 0 };
+enum { kSuccess = 0, USER_TIMEBASE_NONE = 0, USER_TIMEBASE_SPEC = 1, CNTKCTL_EL1_PL0PCTEN = 1, CNTKCTL_EL1_PL0VCTEN = 2 };
 static struct { unsigned long timebase_frequency_hz; } gPEClockFrequencyInfo;
 static uint32_t boot_arg, property;
 static unsigned property_size;
@@ -482,6 +483,7 @@ static int SecureDTGetProperty(DTEntry e, const char *n, void const **v, unsigne
 @SOURCE@
 static uint64_t to_counter(uint32_t dec_value) { uint64_t ticks = dec_value; @SET@ return ticks; }
 static uint32_t from_counter(uint32_t dec) { @GET@ return dec; }
+static uint64_t el0_access(void) { uint64_t cntkctl = 0; @EL0@ return cntkctl; }
 static unsigned long configure(unsigned long hz, uint32_t arg, uint32_t prop, unsigned size)
 {
 	ml_timebase_scale_num = ml_timebase_scale_den = 1;
@@ -500,7 +502,7 @@ int main(void)
 	const uint32_t off[][3] = { {0, 0, 4}, {19200000, 0, 4}, {0, 19200000, 4}, {0, 24000000, 8}, {24000001, 0, 4} };
 	for (int i = 0; i < 5; i++) {
 		CHECK(configure(19200000, off[i][0], off[i][1], off[i][2]) == 19200000);
-		CHECK(!timebase_scaled());
+		CHECK(!timebase_scaled() && user_timebase_type() == USER_TIMEBASE_SPEC && el0_access() == 3);
 		for (int k = 0; k < 100000; k++) { NEXT; CHECK(timebase_from_counter(s) == s); CHECK(to_counter((uint32_t)s) == (uint32_t)s); CHECK(from_counter((uint32_t)s) == (uint32_t)s); }
 	}
 	/* 24 MHz over 19.2 MHz, by boot-arg, by property, and the boot-arg first */
@@ -508,6 +510,8 @@ int main(void)
 	CHECK(ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4);
 	CHECK(configure(19200000, 24000000, 48000000, 4) == 24000000);
 	CHECK(ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4);
+	/* mach_absolute_time has to trap, and code that reads the counter itself must still be able to */
+	CHECK(user_timebase_type() == USER_TIMEBASE_NONE && el0_access() == 3);
 	uint64_t last = 0;
 	for (uint64_t c = 0; c < 3000000; c++) { uint64_t t = timebase_from_counter(c); CHECK(t == c * 5 / 4 && t >= last); last = t; }
 	for (int k = 0; k < 3000000; k++) {
@@ -530,7 +534,9 @@ int main(void)
 }
 '''
 TIMEBASE_PLANTED = [('+ ml_timebase_scale_num - 1) / ml_timebase_scale_num', ') / ml_timebase_scale_num'),
-                    ('counter % den * num / den', '0'), ('size == sizeof(target)', 'size'), ('(int32_t)dec > 0', 'true')]
+                    ('counter % den * num / den', '0'), ('size == sizeof(target)', 'size'), ('(int32_t)dec > 0', 'true'),
+                    ('if (timebase_scaled()) {\n\t\treturn USER_TIMEBASE_NONE', 'if (false) {\n\t\treturn USER_TIMEBASE_NONE'),
+                    (' || timebase_scaled()', '')]
 
 
 def take(text, start, end):
@@ -542,9 +548,11 @@ def test_timebase(tmp, change=None):
     mr = open(os.path.join(TREE, 'osfmk/arm64/machine_routines.c'), encoding='utf-8').read()
     pe = open(os.path.join(TREE, 'pexpert/arm/pe_identify_machine.c'), encoding='utf-8').read()
     source = '\n'.join([take(mr, 'SECURITY_READ_ONLY_LATE(uint32_t) ml_timebase_scale_num = 1', '_den = 1;'), take(mr, 'static inline bool\ntimebase_scaled', '\n}\n'),
+                        take(mr, 'uint8_t\nuser_timebase_type(void)\n{', '\n}\n'),
                         take(mr, 'static inline uint64_t\ntimebase_from_counter', '\n}\n'), take(pe, 'static void\npe_scale_timebase', '\n}\n')])
     text = TIMEBASE.replace('@SOURCE@', source).replace('@SET@', take(mr, '	if (timebase_scaled()) {\n		/* Rounded up', '\n	}\n'))
     text = text.replace('@GET@', take(mr, '	if (timebase_scaled() && ', '\n	}\n'))
+    text = text.replace('@EL0@', take(mr, '	if (user_timebase_type() != ', '\n	}\n'))
     if change:
         assert text.count(change[0]) == 1, change
         text = text.replace(*change)
