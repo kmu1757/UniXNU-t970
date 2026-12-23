@@ -52,6 +52,8 @@ jobs:
           set -euo pipefail
           python3 device/xnu27/check.py --require-stage
           python3 -B device/xnu27/test_ufs_extents.py
+          python3 -B device/xnu27/test_fb_swap.py
+          python3 -B device/xnu27/test_surface_abi.py
           echo "name=$(cat device/xnu27/STAGE)" >> "$GITHUB_OUTPUT"
       - name: tools
         env:
@@ -100,6 +102,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$CCACHE_DIR"; ccache -z >/dev/null || true
           python3 device/xnu27/build.py --work "$PWD/x27" 2>&1 | tee -a build-27.log
+      - name: exec requests of 18.7 and 27
+        # Reads the tree the build has just patched. test_cpu27.py is not run here: it needs unicorn.
+        run: python3 -B device/xnu27/test_exec_abi.py --xnu x27/tree/.cache/xnu-work
       - name: result
         id: result
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}

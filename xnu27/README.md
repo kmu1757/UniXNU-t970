@@ -24,12 +24,21 @@ has booted. The 18.7 build on `main` does not use this directory.
     python xnu27/link_kexts.py --kernel <CI kernel> --prelinked <22H374 kernelcache>  # local only: kext names it lacks
     python xnu27/readback.py --kernel <CI kernel>  # drivers, classes, PAC instructions, kalloc index, slide
     python xnu27/test_ufs_extents.py            # root parser against good, truncated and corrupted extent tables
+    python xnu27/test_exec_abi.py --xnu <patched tree>  # exec, posix_spawn, shared region answer, sysctls: 18.7 and 27
+    python xnu27/test_fb_swap.py                # display requests of 18.7 and 27
+    python xnu27/test_surface_abi.py            # surface requests of 18.7 and 27
+    python xnu27/test_cpu27.py <patched tree>   # emulated instructions and the timebase; needs clang 18, numpy, unicorn 2
+
+One kernel serves both user spaces. A request is told by its size where 18.7 and 27 send different ones, and any other
+size is logged once and refused. Where no size tells them apart, `pong_user_is_27()` (kern_exec.c) does: true once process
+1 is an arm64e program, which the 27 launchd is and the 18.7 one is not. Nothing of the 27 half has run on the tablet.
 
 Boot-args this kernel adds to the 18.7 ones, all off by default:
 
 | boot-arg | what |
 |---|---|
 | `pong_sr_trace=1` | log every shared cache check and mapping dyld asks for, and which check refused it |
+| `timebase-hz=24000000` | show user space a 24 MHz timebase over the 19.2 MHz counter; also a device tree property of the cpu node |
 | `native_tg_policy=1` | the thread group rules of `base/`: UI groups critical, connectivity daemons in groups of their own |
 
 Edit in the merge work tree (see `export.py --help`), not in `patches/`. One person per group; do not commit in the
