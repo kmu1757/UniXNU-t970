@@ -257,7 +257,7 @@ static unsigned checks, failures;
 
 struct Request {                        // one IOConnectCallMethod
   std::vector<uint64_t> scalars; std::string in; IOMemoryDescriptor *ool = NULL; size_t shift = 0;
-  uint64_t out[4] = {}; uint8_t reply[0xc68] = {}; uint32_t replySize = sizeof (reply);
+  uint64_t out[4] = {}; uint8_t reply[0xc68] = {}; uint32_t replySize = sizeof (reply), outs = 1;
   IOReturn call (IOUserClient *c, uint32_t selector) {
     // the client's bytes at any alignment, with nothing readable after them (ASan)
     uint8_t *copy = (uint8_t *) malloc (in.size () + shift + 1);
@@ -267,7 +267,7 @@ struct Request {                        // one IOConnectCallMethod
     IOExternalMethodArguments a = {};
     a.scalarInput = scalars.data (); a.scalarInputCount = (uint32_t) scalars.size ();
     if (ool) a.structureInputDescriptor = ool; else { a.structureInput = at; a.structureInputSize = (uint32_t) in.size (); }
-    a.scalarOutput = out; a.scalarOutputCount = 1; a.structureOutput = reply; a.structureOutputSize = replySize;
+    a.scalarOutput = out; a.scalarOutputCount = outs; a.structureOutput = reply; a.structureOutputSize = replySize;
     IOReturn r = c->externalMethod (selector, &a, NULL, NULL, NULL);
     replySize = a.structureOutputSize; free (copy);
     return r;
@@ -352,6 +352,17 @@ static void fixed (bool on27) {
   for (unsigned i = 0; i < 20; ++i) { bool found; IOService *t; found = c->getTargetAndTrapForIndex (&t, i) != NULL;
     CHECK (found == ((i < 10 && i != 6 && i != 7) || (on27 && i >= 10 && i < 13))); }
   if (on27) for (unsigned i = 10; i < 13; ++i) CHECK (trap (c, i, sid, 0) == kIOReturnUnsupported);
+  // the transaction list, which nothing can be put on: empty for a surface the client has; unknown to 18.7. The buffer is not touched.
+  auto list = [&] (uint32_t s, std::vector<uint64_t> more, uint32_t outs, bool empty, IOReturn want) {
+    Request q; q.scalars = {s}; q.scalars.insert (q.scalars.end (), more.begin (), more.end ()); q.outs = outs;
+    for (auto &o : q.out) o = ~0ull;
+    CHECK (q.call (c, 58) == want); for (unsigned i = 0; i < 4; ++i) CHECK (q.out[i] == (empty && i < 3 ? 0 : ~0ull)); };
+  const IOReturn bad = on27 ? kIOReturnBadArgument : kIOReturnUnsupported;
+  for (uint64_t filter : {0, 1, 2, 3}) for (uint64_t prune : {0, 1}) list (sid, {1, 30, filter, prune}, 3, on27, on27 ? kIOReturnSuccess : bad);
+  list (sid + 1, {1, 30, 0, 1}, 3, false, bad); list (0, {1, 30, 0, 1}, 3, false, bad);
+  list (sid, {1, 30, 0}, 3, false, bad); list (sid, {1, 30, 0, 1, 0}, 3, false, bad); list (sid, {1, 30, 0, 1}, 2, false, bad); list (sid, {1, 30, 0, 1}, 4, false, bad);
+  { Request q; q.scalars = {sid}; CHECK (q.call (c, 59) == kIOReturnUnsupported); }
+  { Request q; q.scalars = {sid, 1, 1, 0}; CHECK (q.call (c, 57) == kIOReturnUnsupported); }    // 27: append, as trap 11
 
   // trap 8 takes away the structure and the values, nothing beside them
   CHECK (set (bulk (request, bytes, (1ull << count) - 1, sid, 0xee)) == kIOReturnSuccess);
@@ -448,7 +459,8 @@ static void transcript () {
     if (op < 3) { q.in = bulk (lengths[r () % 11], r () % 4 ? 0x74 : r () % 0x90, mask, s, (uint8_t) r ()); ret = q.call (c, 27); }
     else if (op == 3) { uint32_t seed = 0; bool all = r () % 4 == 0; ret = trap (c, all ? 8 : 9, s, all ? (uint64_t) (uintptr_t) &seed : mask); q.reply[0] = (uint8_t) seed; }
     else if (op == 4) { q.scalars = {s, r () % 300}; ret = q.call (c, 5); }
-    else if (op == 5) { IOService *t; unsigned i = r () % 20; found = c->getTargetAndTrapForIndex (&t, i) != NULL; ret = (IOReturn) i; }
+    else if (op == 5) { IOService *t; unsigned i = r () % 20; found = c->getTargetAndTrapForIndex (&t, i) != NULL; ret = (IOReturn) i;
+      if (i >= 17) { q.scalars = {s, 0, 30, 0, 1}; q.outs = 3; ret = q.call (c, 40 + i); } }     // 57 to 59
     else {
       std::string k = "k" + std::to_string (r () % 5);
       q.in = op == 6 ? value (s, r () % 3 ? "A 2 N " + std::to_string (r ()) + " S " + k : "A 1 D 1 " + k + " N 5", r () % 9) : value (s, r () % 9 ? k : "", r () % 9);

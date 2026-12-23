@@ -102,6 +102,7 @@ enum {
 	kSurfaceMethodDetachModeCode    = 43,
 	kSurfaceMethodSetOwnershipIdentity = 44,
 	kSurfaceMethodSetCoreVideoBridgedKeys = 54,
+	kSurfaceMethodQueryTransactionList = 58,        /* 24C101 only; 22H374 has another request here, never sent */
 };
 
 /* IOConnectTrap indices */
@@ -2197,6 +2198,27 @@ IOSurfaceRootUserClient::pongExternalMethod(uint32_t selector, IOExternalMethodA
 		IOLockUnlock(gSurfaceLock);
 		return ref ? kIOReturnSuccess : kIOReturnNotFound;
 
+	case kSurfaceMethodQueryTransactionList:
+		/*
+		 * In: surface, user buffer, its entries, filter, prune; out: entries written, on the list, matching.
+		 * QuartzCore asks for each surface it is handed. No list ever has an entry, because trap 11 and selector 57,
+		 * the ways onto one, are refused: so say that, where an error has IOSurface.framework log a fault each time.
+		 */
+		if (!pong_user_is_27()) {
+			break;
+		}
+		if (args->scalarInputCount != 5 || args->scalarOutputCount != 3) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gSurfaceLock);
+		ref = findRef((uint32_t) args->scalarInput[0], false);
+		IOLockUnlock(gSurfaceLock);
+		if (ref == NULL) {
+			return kIOReturnBadArgument;
+		}
+		bzero(args->scalarOutput, 3 * sizeof(args->scalarOutput[0]));
+		return kIOReturnSuccess;
+
 	case kSurfaceMethodLog:
 		/* Diagnostics have no state-changing completion to acknowledge. */
 		if (args->scalarOutputCount != 0) {
@@ -2264,7 +2286,9 @@ IOSurfaceRootUserClient::useCountCommon(uint32_t sid, uint32_t category, int del
 
 /*
  * Traps 10 to 12: nothing here keeps events or transaction lists. IOSurface.framework passes the error on;
- * a success would leave somebody waiting for an event that never comes.
+ * a success would leave somebody waiting for an event that never comes. All but 12 take the port of an
+ * IOSurfaceSharedEvent, which this driver does not make either; 12 has no caller in the 24C101 frameworks.
+ * If 11 is ever implemented, kSurfaceMethodQueryTransactionList has to return what it appended.
  */
 IOReturn
 IOSurfaceRootUserClient::trapUnsupported(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
