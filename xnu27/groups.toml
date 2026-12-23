@@ -4,7 +4,7 @@
 
 [expect]
 base = 98
-existing = 98
+existing = 101
 new = 83
 keep_base = 2
 
@@ -120,9 +120,12 @@ keep_base = []
 task = "T5"
 what = "exec, exit, Mach-O loader, UFS volume mounts"
 existing = [
+    "bsd/dev/arm/kern_machdep.c",
     "bsd/kern/kern_exec.c",
     "bsd/kern/kern_exit.c",
+    "bsd/kern/lockdown_mode.c",
     "bsd/kern/mach_loader.c",
+    "bsd/sys/spawn_internal.h",
 ]
 new = [
     "bsd/kern/pong_userland.c",

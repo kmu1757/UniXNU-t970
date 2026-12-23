@@ -32,9 +32,14 @@
 #include <sys/kpi_socket.h>
 #include <sys/priv.h>
 #include <sys/proc_internal.h>
+#include <sys/random.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
+#include <kern/clock.h>
 #include <kern/startup.h>
 #include <kern/task.h>
 #include <kern/kalloc.h>
@@ -341,14 +346,17 @@ minisandbox_container_path(user_addr_t arg)
 	return error;
 }
 
-/* Which request numbers have been seen: one log line each, to learn what user space asks for. */
-static uint64_t minisandbox_seen;
+/* Which request numbers have been seen: one log line each, to learn what user space asks for (27 goes up to 264;
+ * the last bit stands for everything above). */
+static uint64_t minisandbox_seen[8];
 
 static int
 minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
-	if (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {
-		minisandbox_seen |= 1ULL << call;
+	const unsigned n = MIN((unsigned)call, 8 * 64 - 1u);
+
+	if ((minisandbox_seen[n / 64] & (1ULL << (n % 64))) == 0) {
+		minisandbox_seen[n / 64] |= 1ULL << (n % 64);
 		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
 		    call == SANDBOX_SYSCALL_CONTAINER_PATH ? "answered" : "allowed");
 	}
@@ -464,6 +472,95 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 	}
 	return EPERM;
 }
+
+/*
+ * Values the kexts and the PMU driver of a device publish and the 27 user space reads. In 18.7 they stay unknown
+ * (ENOENT), as they were. So they do for the kernel: clock_initialize_calendar() asks for the monotonic clock before
+ * launchd is loaded, and would count sleep by it from then on.
+ *
+ * There is no PMU clock here. The three clock values are what CoreTime works out for itself on a device without one:
+ * the continuous time, and the distance from it to the calendar.
+ */
+extern bool pong_user_is_27(void);      /* kern_exec.c */
+
+enum {
+	VALUE_DEVELOPER_MODE,
+	VALUE_DEVELOPER_MODE_RESOLVED,
+	VALUE_SANDBOX_SENTINEL,
+	VALUE_CLOCK_USECS,
+	VALUE_CLOCK_RATE,
+	VALUE_CLOCK_OFFSET,
+};
+
+static int
+minimac_value_27(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2, struct sysctl_req *req)
+{
+	/* CoreTime reads 8 bytes, or 16 when it wants to know when the clock was read. */
+	struct { uint64_t usecs, mach_time; } now;
+	uint64_t ns;
+	int64_t offset, ignored;
+	clock_sec_t secs;
+	clock_usec_t usecs;
+	int error, value = 1;
+
+	if (!pong_user_is_27()) {
+		return ENOENT;
+	}
+	switch (arg2) {
+	case VALUE_DEVELOPER_MODE:
+		value = developer_mode_state();
+		return SYSCTL_OUT(req, &value, sizeof(value));
+	case VALUE_DEVELOPER_MODE_RESOLVED:
+		return SYSCTL_OUT(req, &value, sizeof(value));
+	case VALUE_SANDBOX_SENTINEL: {
+		/* the middle of the temporary names of libsystem_sandbox; one per boot */
+		static uint32_t boot_random;
+		uint32_t none = 0, fresh;
+		char sentinel[sizeof(".sb-01234567")];
+
+		read_random(&fresh, sizeof(fresh));
+		__atomic_compare_exchange_n(&boot_random, &none, fresh | 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		snprintf(sentinel, sizeof(sentinel), ".sb-%08x", boot_random);
+		return SYSCTL_OUT(req, sentinel, sizeof(sentinel));
+	}
+	case VALUE_CLOCK_RATE:
+		now.usecs = 1;                  /* the step of the value below; the counter itself is finer */
+		return SYSCTL_OUT(req, &now.usecs, sizeof(now.usecs));
+	default:
+		break;
+	}
+
+	/* all three from one reading of the counter */
+	clock_get_calendar_absolute_and_microtime(&secs, &usecs, &now.mach_time);
+	absolutetime_to_nanoseconds(absolutetime_to_continuoustime(now.mach_time), &ns);
+	now.usecs = ns / NSEC_PER_USEC;
+	if (arg2 == VALUE_CLOCK_USECS) {
+		return SYSCTL_OUT(req, &now, req->oldlen > sizeof(now.usecs) ? sizeof(now) : sizeof(now.usecs));
+	}
+	/* A new offset is taken and dropped: settimeofday() has already moved the calendar, and with it this value. */
+	offset = (int64_t)secs * (int64_t)USEC_PER_SEC + (int64_t)usecs - (int64_t)now.usecs;
+	error = SYSCTL_OUT(req, &offset, sizeof(offset));
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		error = SYSCTL_IN(req, &ignored, sizeof(ignored));
+	}
+	return error;
+}
+
+SYSCTL_DECL(_security_mac);
+SYSCTL_NODE(_security_mac, OID_AUTO, amfi, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "AMFI (stand-in)");
+SYSCTL_NODE(_security_mac, OID_AUTO, sandbox, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "Sandbox (stand-in)");
+SYSCTL_PROC(_security_mac_amfi, OID_AUTO, developer_mode_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, VALUE_DEVELOPER_MODE, minimac_value_27, "I", "");
+SYSCTL_PROC(_security_mac_amfi, OID_AUTO, developer_mode_resolved, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, VALUE_DEVELOPER_MODE_RESOLVED, minimac_value_27, "I", "");
+SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, sentinel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, VALUE_SANDBOX_SENTINEL, minimac_value_27, "A", "");
+SYSCTL_PROC(_kern, OID_AUTO, monotonicclock_usecs, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, VALUE_CLOCK_USECS, minimac_value_27, "Q", "");
+SYSCTL_PROC(_kern, OID_AUTO, monotonicclock_rate_usecs, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, VALUE_CLOCK_RATE, minimac_value_27, "Q", "");
+SYSCTL_PROC(_kern, OID_AUTO, monotoniclock_offset_usecs, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, VALUE_CLOCK_OFFSET, minimac_value_27, "Q", "");
 
 static const struct mac_policy_ops minisandbox_ops = {
 	.mpo_policy_syscall = minisandbox_policy_syscall,

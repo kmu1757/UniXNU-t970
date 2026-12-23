@@ -1,8 +1,104 @@
+diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+index 58769e07a30019937e4d95cfc2508b5895831791..b25e37f39baf71182afe590214ce8230fc167208 100644
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -18,6 +18,7 @@
+ #include        <pexpert/arm64/board_config.h>
+ 
+ int ml_grade_binary(cpu_type_t, cpu_subtype_t, cpu_subtype_t, bool);
++extern bool pong_accepts_arm64e(void);  /* kern_exec.c */
+ 
+ #if __arm64__
+ static cpu_subtype_t cpu_subtype32(void);
+@@ -91,6 +92,13 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+ 				return 9;
++			case CPU_SUBTYPE_ARM64E:
++				/*
++				 * The 27 user space is arm64e only; its PAC instructions were rewritten beforehand.
++				 * Below arm64, so a fat file still runs its arm64 slice. In 18.7 the answer stays 0.
++				 * After Bergamota's 0131-ios18-arm64e-exec.patch (APSL-2.0).
++				 */
++				return pong_accepts_arm64e() ? 8 : 0;
+ 			}
+ 			break;
+ 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df5d0c6d90 100644
+index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..4e5ec96e395e9d76af06a76669b19a61e11914b0 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2978,6 +2978,41 @@ struct execsw {
+@@ -170,6 +170,7 @@
+ #include <vm/vm_pageout_xnu.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_reclaim_xnu.h>
++#include <vm/vm_shared_region_internal.h>
+ 
+ #include <kdp/kdp_dyld.h>
+ 
+@@ -1925,6 +1926,44 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
+     0, 0, rsr_version_sysctl, "I", "");
+ #endif /* XNU_TARGET_OS_OSX */
+ 
++static bool pong_launchd_is_arm64e, pong_others_started;
++
++/*
++ * Whether the user space of this boot is the 27 one, for requests whose size does not tell. launchd is arm64e there
++ * and arm64 in 18.7. False until launchd has been loaded: process 1 may first run our static arm64 init, which execs
++ * launchd before any other process exists.
++ */
++extern bool pong_user_is_27(void);
++bool
++pong_user_is_27(void)
++{
++	return pong_launchd_is_arm64e;
++}
++
++/* ml_grade_binary(): is an arm64e program acceptable? In 18.7 it is not, which is certain once launchd starts others. */
++extern bool pong_accepts_arm64e(void);
++bool
++pong_accepts_arm64e(void)
++{
++	return pong_launchd_is_arm64e || !pong_others_started;
++}
++
++/* One log line per value (modulo 64) of a request this kernel does not know, or per bit of the extras. */
++static uint64_t exec_port_actions_seen, exec_attr_sizes_seen, exec_attr_extras_seen;
++
++static bool
++exec_new_bits(uint64_t *seen, uint64_t bits)
++{
++	/* the plain load keeps the shared line clean once everything has been said */
++	return (os_atomic_load(seen, relaxed) & bits) != bits && (os_atomic_or_orig(seen, bits, relaxed) & bits) != bits;
++}
++
++static bool
++exec_first_time(uint64_t *seen, uint64_t value)
++{
++	return exec_new_bits(seen, 1ULL << (value % 64));
++}
++
+ /*
+  * exec_mach_imgact
+  *
+@@ -2172,6 +2211,16 @@ grade:
+ #endif /* XNU_TARGET_OS_OSX */
+ 	proc_unlock(p);
+ 
++	if (task_pid(task) == 1) {
++		const bool arm64e = (imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E;
++
++		if (arm64e != pong_launchd_is_arm64e) {
++			pong_launchd_is_arm64e = arm64e;
++			/* The arm64 init before the 27 launchd left an empty shared region of the 18.7 size: do not find it. */
++			vm_shared_region_pivot();
++		}
++	}
++
+ 	/*
+ 	 * Setup runtime mitigations.
+ 	 */
+@@ -2978,6 +3027,41 @@ struct execsw {
   *	<ex_imgact>:???			[anything an imgact can return]
   *	EDEADLK				Process is being terminated
   */
@@ -44,7 +140,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  static int
  exec_activate_image(struct image_params *imgp)
  {
-@@ -2988,6 +3023,7 @@ exec_activate_image(struct image_params *imgp)
+@@ -2988,6 +3072,7 @@ exec_activate_image(struct image_params *imgp)
  	int once = 1;   /* save SGUID-ness for interpreted files */
  	int i;
  	int itercount = 0;
@@ -52,7 +148,17 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
  
  	/*
-@@ -3024,8 +3060,11 @@ exec_activate_image(struct image_params *imgp)
+@@ -2997,6 +3082,9 @@ exec_activate_image(struct image_params *imgp)
+ 	if (imgp->ip_flags & IMGPF_EXEC) {
+ 		p = current_proc();
+ 	}
++	if (proc_getpid(p) != 1 && !pong_others_started) {
++		pong_others_started = true;
++	}
+ 
+ 	/*
+ 	 * Snapshot the initiating image before exec switches tasks. For spawn,
+@@ -3024,8 +3112,11 @@ exec_activate_image(struct image_params *imgp)
  
  	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
  
@@ -65,7 +171,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  
  again:
  	error = namei(ndp);
-@@ -3172,6 +3211,9 @@ bad_notrans:
+@@ -3172,6 +3263,9 @@ bad_notrans:
  		nameidone(imgp->ip_ndp);
  	}
  	kfree_type(struct nameidata, ndp);
@@ -75,7 +181,18 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  
  	return error;
  }
-@@ -3556,6 +3598,44 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
+@@ -3396,6 +3490,10 @@ exec_handle_port_actions(struct image_params *imgp,
+ 			}
+ 			break;
+ 		default:
++			if (exec_first_time(&exec_port_actions_seen, (uint64_t)act->port_type)) {
++				printf("posix_spawn: port action %d refused (first seen from %s[%d])\n", (int)act->port_type,
++				    current_proc()->p_comm, proc_getpid(current_proc()));
++			}
+ 			ret = EINVAL;
+ 			goto done;
+ 		}
+@@ -3556,6 +3654,44 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
  	return 0;
  }
  
@@ -120,7 +237,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  
  /*
   * exec_handle_file_actions
-@@ -3627,7 +3707,11 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+@@ -3627,7 +3763,11 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
  			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
  
  			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
@@ -132,7 +249,36 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  			    imgp->ip_vfs_context);
  
  			error = open1(imgp->ip_vfs_context, ndp,
-@@ -6782,6 +6866,105 @@ bad:
+@@ -4489,7 +4629,27 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 			 * This is a bit fragile: <rdar://problem/16427422>
+ 			 */
+ 
+-			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
++			if (is_64 && px_args.attr_size == POSIX_SPAWNATTR_SIZE_27) {
++				struct _posix_spawnattr_27 px_sa27;
++				uint64_t extras;
++
++				if ((error = copyin(px_args.attrp, &px_sa27, sizeof(px_sa27))) != 0) {
++					goto bad;
++				}
++				extras = posix_spawnattr_from_27(&px_sa27, &px_sa);
++				if (extras != 0 && exec_new_bits(&exec_attr_extras_seen, extras)) {
++					printf("posix_spawn: ignored options 0x%x, security flags 0x%x, sanitizers %u "
++					    "(first seen from %s[%d])\n", (uint32_t)(extras >> 32), (uint32_t)extras & 0xffff0000u,
++					    px_sa27.psa_use_sanitizers, p->p_comm, proc_getpid(p));
++				}
++			} else if (is_64 && px_args.attr_size != sizeof(px_sa)) {
++				if (exec_first_time(&exec_attr_sizes_seen, px_args.attr_size / 4)) {
++					printf("posix_spawn: attributes of 0x%llx bytes refused (first seen from %s[%d])\n",
++					    (uint64_t)px_args.attr_size, p->p_comm, proc_getpid(p));
++				}
++				error = EINVAL;
++				goto bad;
++			} else if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
+ 
+@@ -6782,6 +6942,105 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -238,7 +384,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  __attribute__((noinline))
  static int
  exec_extract_strings(struct image_params *imgp)
-@@ -6956,6 +7139,56 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6956,6 +7215,56 @@ exec_extract_strings(struct image_params *imgp)
  	}
  
  	/* Save space for envv[] NULL terminator */
@@ -295,7 +441,59 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
  		goto bad;
-@@ -8002,7 +8235,11 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -7048,9 +7357,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, exe_boothash_salt_generate);
+ #define DYLD_FLAGS_KEY "dyld_flags="
+ #define SUBSYSTEM_ROOT_PATH_KEY "subsystem_root_path="
+ #define APP_BOOT_SESSION_KEY "executable_boothash="
+-#if __has_feature(ptrauth_calls)
+ #define PTRAUTH_DISABLED_FLAG "ptrauth_disabled=1"
+-#endif /* __has_feature(ptrauth_calls) */
+ #define MAIN_TH_PORT_KEY "th_port="
+ 
+ #define FSID_MAX_STRING "0x1234567890abcdef,0x1234567890abcdef"
+@@ -7099,14 +7406,17 @@ exec_add_entropy_key(struct image_params *imgp,
+ extern uint64_t dyld_flags;
+ #endif
+ 
+-#if __has_feature(ptrauth_calls)
++/* A CPU without PAC runs every arm64e program this way (after Bergamota's 0131-ios18-arm64e-exec.patch, APSL-2.0). */
+ static inline bool
+ is_arm64e_running_as_arm64(const struct image_params *imgp)
+ {
+-	return (imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E &&
+-	       (imgp->ip_flags & IMGPF_NOJOP);
+-}
++#if __has_feature(ptrauth_calls)
++	if ((imgp->ip_flags & IMGPF_NOJOP) == 0) {
++		return false;
++	}
+ #endif /* __has_feature(ptrauth_calls) */
++	return (imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E;
++}
+ 
+ _Atomic uint64_t libmalloc_experiment_factors = 0;
+ 
+@@ -7300,7 +7610,10 @@ exec_add_apple_strings(struct image_params *imgp,
+ 
+ 		imgp->ip_applec++;
+ 	}
+-#if __has_feature(ptrauth_calls)
++	/*
++	 * Never add "dyld_hw_tpro": it sends the 27 dyld to a register only Apple CPUs have, and it stops at a brk
++	 * because the commpage does not describe one.
++	 */
+ 	if (is_arm64e_running_as_arm64(imgp)) {
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(PTRAUTH_DISABLED_FLAG), UIO_SYSSPACE, FALSE);
+ 		if (error) {
+@@ -7309,7 +7622,6 @@ exec_add_apple_strings(struct image_params *imgp,
+ 
+ 		imgp->ip_applec++;
+ 	}
+-#endif /* __has_feature(ptrauth_calls) */
+ 
+ 	/*
+ 	 * Add main thread mach port name
+@@ -8002,7 +8314,11 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
  #if !DEVELOPMENT && !DEBUG
  #error The offline owner cache mount is a development instrument
  #endif
@@ -307,7 +505,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
  extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const char *);
  #endif
-@@ -8010,7 +8247,9 @@ extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const
+@@ -8010,7 +8326,9 @@ extern int native_owner_publish_boot_manifest(dev_t, const char *, dev_t, const
  extern void commpage_update_dyld_flags(uint64_t);
  volatile uint64_t native_owner_cache_dyld_flags = 0;
  #endif
@@ -317,7 +515,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  volatile int native_owner_cache_stage = 0;
  volatile int native_owner_cache_status = -1;
  volatile int native_owner_cache_mount_status = -1;
-@@ -8020,6 +8259,7 @@ volatile int native_owner_cache_root_recheck = 0;
+@@ -8020,6 +8338,7 @@ volatile int native_owner_cache_root_recheck = 0;
  volatile uint64_t native_owner_cache_actual_mount_flags = 0;
  volatile uintptr_t native_owner_cache_original_root = 0;
  volatile uintptr_t native_owner_cache_current_root = 0;
@@ -325,7 +523,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  volatile int native_owner_cache_native_union = 0;
  volatile dev_t native_owner_cache_selected_device = NODEV;
  volatile dev_t native_owner_cache_mounted_device = NODEV;
-@@ -8035,9 +8275,13 @@ static int
+@@ -8035,9 +8354,13 @@ static int
  native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
  {
  #ifndef XNU_OWNER_CACHE_VOLUME_UUID
@@ -340,7 +538,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  #if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
  #if !CONFIG_UNION_MOUNTS
  #error The owner composition requires the original native union-mount implementation
-@@ -8047,19 +8291,22 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+@@ -8047,19 +8370,22 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
  	const char *mountpoint = "/private/preboot";
  #endif
  #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
@@ -366,7 +564,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	uint8_t mount_data[0x150] = {0};
  	uint64_t mount_flags = MNT_RDONLY;
  	uint16_t mount_mode = 1;
-@@ -8079,33 +8326,80 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+@@ -8079,33 +8405,80 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
  	request.flags |= MNT_UNION;
  #endif
  	if (device_vnode) vnode_put(device_vnode);
@@ -453,7 +651,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	device_vnode = vfs_devvp(cache_mount);
  	dev_t actual = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
  	if (device_vnode) vnode_put(device_vnode);
-@@ -8117,14 +8411,43 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+@@ -8117,14 +8490,43 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
  	int native_union = (vfs_flags(cache_mount) & MNT_UNION) &&
  	    vnode_mountedhere(original_os_root) == cache_mount && rootvnode == mounted_root;
  	native_owner_cache_native_union = native_union;
@@ -497,7 +695,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
  	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
  #if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
-@@ -8137,12 +8460,20 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+@@ -8137,12 +8539,20 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
  	native_owner_cache_stage = 6;
  done:
  	if (mounted_root) vnode_put(mounted_root);
@@ -519,7 +717,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	        selected, volume)) error = EAUTH;
  #endif
  #if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
-@@ -8163,13 +8494,22 @@ done:
+@@ -8163,13 +8573,22 @@ done:
  
  #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
  #if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
@@ -544,7 +742,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  #endif
  extern dev_t mdevlookup(int);
  extern int mdevgetrange(int, uint64_t *, uint64_t *);
-@@ -8246,7 +8586,11 @@ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const
+@@ -8246,7 +8665,11 @@ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const
   * be part of the Data seed and the seed's persistent store survives a plugin rebuild. Missing directories below /private/var/ngpu are
   * created. A malformed addon is refused as a whole; a file that cannot be written keeps its old content.
   * Counters for the boot log: files in the addon (-1 none), files written, files already equal, failures and the last error. */
@@ -556,7 +754,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  #include <libkern/zlib.h>
  /* zlib's state, from kalloc with its size in front (the default allocator of the kernel's zlib is not meant for this). */
  static voidpf
-@@ -8966,16 +9310,38 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8966,16 +9389,38 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
@@ -597,7 +795,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
  	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
  #else
-@@ -9013,6 +9379,10 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -9013,6 +9458,10 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
  	if (error) goto done;
  	mount_t data_mount = vnode_mount(data_root);
@@ -608,7 +806,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	vnode_t device_node = vfs_devvp(data_mount);
  	dev_t actual = device_node ? vnode_specrdev(device_node) : NODEV;
  	if (device_node) vnode_put(device_node);
-@@ -9117,10 +9487,10 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path,
+@@ -9117,10 +9566,10 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path,
  }
  
  static const char * init_programs[] = {
@@ -621,7 +819,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  	"/usr/appleinternal/sbin/launchd.development",
  #endif
  	"/sbin/launchd",
-@@ -9170,20 +9540,40 @@ load_init_program(proc_t p)
+@@ -9170,20 +9619,40 @@ load_init_program(proc_t p)
  	exec_log_handle = os_log_create("com.apple.xnu.bsd", "exec");
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -665,7 +863,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
  	extern int sheng_boot_watchdog_policy(void *, uint64_t);
  	boot_progress_stage("temporary watchdog launch policy enter");
-@@ -9191,7 +9581,9 @@ load_init_program(proc_t p)
+@@ -9191,7 +9660,9 @@ load_init_program(proc_t p)
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
  #endif
@@ -675,7 +873,7 @@ index f8cb56a0bc9146ec2e26c156a102bdde0e20bc0b..0f3323afdd9e52600484fd27468fa7df
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -9238,6 +9630,21 @@ load_init_program(proc_t p)
+@@ -9238,6 +9709,21 @@ load_init_program(proc_t p)
  	}
  #endif
  
@@ -836,3 +1034,76 @@ index 961d45680f3561c660041de20430b44031934321..05a7f72c91a6165b61f179b5d2825ee8
  
  	if (p->p_crash_behavior != 0 || p == initproc) {
  		proc_handle_critical_exit(p, rv);
+diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
+index 1c104b3f2519f1f1445f83be056e6ef81bb456f1..1531dc2321c8a270b46a2c35aa2063b4deb947d4 100644
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -39,6 +39,8 @@ int lockdown_mode_state = 0;
+ 
+ SYSCTL_DECL(_security_mac);
+ SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
++/* the name the 27 libsystem_darwin reads; the 18.7 one never asks */
++SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
+ 
+ __startup_func
+ void
+diff --git a/bsd/sys/spawn_internal.h b/bsd/sys/spawn_internal.h
+index 4586f2931b8f99440405e5a227b6fec218722324..46fb6c77e6b6289ec17659b9a64346a307b9620a 100644
+--- a/bsd/sys/spawn_internal.h
++++ b/bsd/sys/spawn_internal.h
+@@ -514,6 +514,55 @@ struct _posix_spawn_args_desc {
+ };
+ 
+ #ifdef KERNEL
++/* spawnattr 27 begin (test_exec_abi.py compiles the lines up to the end mark on a PC) */
++/*
++ * What the posix_spawn() of iPadOS 27.3.1 passes: 0x100 bytes, of which the kernel reads the part before the
++ * pointers. The same as struct _posix_spawnattr up to psa_launch_type; the security flags grew to 32 bits and a
++ * byte was added behind them. The gaps are never initialized by the 27 libsystem_kernel: do not look at them.
++ */
++#define POSIX_SPAWNATTR_SIZE_27 0x100
++
++struct _posix_spawnattr_27 {
++	uint8_t         psa_same[0xa9];
++	uint8_t         psa_gap1[3];
++	uint32_t        psa_sec_flags;
++	uint8_t         psa_use_sanitizers;
++	uint8_t         psa_gap2[3];
++	uint32_t        psa_crash_count;
++	uint32_t        psa_throttle_timeout;
++	uint32_t        psa_kqworkloop_soft_limit;
++	uint32_t        psa_kqworkloop_hard_limit;
++	uint32_t        psa_conclave_mem_limit;
++};
++
++_Static_assert(sizeof(struct _posix_spawnattr) == 0xf8, "18.7 spawn attributes");
++_Static_assert(__offsetof(struct _posix_spawnattr, psa_launch_type) == 0xa8, "fields shared by 18.7 and 27");
++_Static_assert(__offsetof(struct _posix_spawnattr, psa_ports) == 0xc0, "18.7 spawn attributes before the pointers");
++_Static_assert(__offsetof(struct _posix_spawnattr_27, psa_sec_flags) == 0xac, "27 security flags");
++_Static_assert(__offsetof(struct _posix_spawnattr_27, psa_crash_count) == 0xb4, "27 crash count");
++_Static_assert(sizeof(struct _posix_spawnattr_27) == 0xc8, "27 spawn attributes before the pointers");
++
++/*
++ * Fills everything in *to before the pointers. Returns what the caller asked for and this kernel cannot do, 0 for
++ * nothing: unknown options (27 has 0x10 to 0x200 for the shared region) in the upper half, the upper security flags in
++ * their place, bit 0 for the sanitizers.
++ */
++static inline uint64_t
++posix_spawnattr_from_27(const struct _posix_spawnattr_27 *from, struct _posix_spawnattr *to)
++{
++	__builtin_memcpy(to, from->psa_same, sizeof(from->psa_same));
++	to->psa_sec_flags = (uint16_t)from->psa_sec_flags;
++	to->psa_crash_count = from->psa_crash_count;
++	to->psa_throttle_timeout = from->psa_throttle_timeout;
++	to->psa_kqworkloop_soft_limit = from->psa_kqworkloop_soft_limit;
++	to->psa_kqworkloop_hard_limit = from->psa_kqworkloop_hard_limit;
++	to->psa_conclave_mem_limit = from->psa_conclave_mem_limit;
++	return (uint64_t)(to->psa_options & ~(PSA_OPTION_PLUGIN_HOST_DISABLE_A_KEYS | PSA_OPTION_ALT_ROSETTA |
++	       PSA_OPTION_DATALESS_IOPOLICY | PSA_OPTION_PAGEIN_TELEMETRY)) << 32 |
++	       (from->psa_sec_flags & 0xffff0000u) | (from->psa_use_sanitizers != 0);
++}
++/* spawnattr 27 end */
++
+ #include <sys/appleapiopts.h>
+ #ifdef __APPLE_API_PRIVATE
+ 
