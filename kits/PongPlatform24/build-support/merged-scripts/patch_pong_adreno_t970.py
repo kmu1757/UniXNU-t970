@@ -173,15 +173,46 @@ ACCEL_CPP_REPLACEMENTS = (
 )
 
 
+SUBMIT_CPP_REPLACEMENTS = (
+    # Where a client's time goes, per connection slot, added up when a job retires (12-22 drag: 13 ms of GPU wait at any clock).
+    # sync: CPU cache maintenance before the ring write; acquire: the maintenance after completion; gpu: everything between
+    # (queueing, execution and how late the completion was noticed). Printed first by `metaldiag`.
+    ('extern "C" {volatile uint32_t native_adreno_acquire_batches[2];}\n',
+     'extern "C" {volatile uint32_t native_adreno_acquire_batches[2];}\n'
+     '/* [connection slot]: pid, jobs retired, sync us, acquire us, gpu us; a slot another process takes over starts again at zero */\n'
+     'extern "C" {volatile uint64_t native_adreno_client_time[16][5];}\n'),
+    ('    const uint64_t acquire_us=now>=acquire_began?now-acquire_began:0;\n',
+     '    const uint64_t acquire_us=now>=acquire_began?now-acquire_began:0;\n'
+     '    if(context<16 && job.submit_us) {\n'
+     '        volatile uint64_t *c=native_adreno_client_time[context];\n'
+     '        const uint64_t rung=job.submit_us+job.sync_us;\n'
+     '        if(c[0]!=uint32_t(job.pid)) {c[1]=c[2]=c[3]=c[4]=0;c[0]=uint32_t(job.pid);}\n'
+     '        c[1]=c[1]+1;c[2]=c[2]+job.sync_us;c[3]=c[3]+acquire_us;c[4]=c[4]+(acquire_began>=rung?acquire_began-rung:0);\n'
+     '    }\n'),
+)
+
 PUBLISH_CPP_REPLACEMENTS = (
-    # USB `metaldiag` (kernel z91): what the Metal plugin and its processes did, from the diagnostic table above
+    # USB `metaldiag` (kernel z91): what the Metal plugin and its processes did, from the diagnostic table above.
+    # The time counters come first: the USB reply holds 700 bytes and the names after them may be cut.
     ('extern "C" {volatile uint32_t native_adreno_view_diag[6],native_adreno_view_kept;}   /* kept: BoCpuUnmap calls that left the view for another lease */\n}\n',
      'extern "C" {volatile uint32_t native_adreno_view_diag[6],native_adreno_view_kept;}   /* kept: BoCpuUnmap calls that left the view for another lease */\n}\n'
+     'extern "C" volatile uint64_t native_adreno_client_time[16][5],native_adreno_explicit_sync_stats[3];\n'
      'extern "C" int pong_metal_diag_usb(char *out,size_t cap)\n{\n'
      '    const NativeAdrenoMetalDiag &d=native_adreno_metal_diag;\n'
-     '    return snprintf(out,cap,"metaldiag: opens=%u closes=%u busy=%u bad=%u grants=%u calls=%u last=%u/%#x attach=%#x props=%u names=%u reports=%u"\n'
+     '    int n=snprintf(out,cap,"metaldiag: hostsync=%llu/%llu slot=pid/jobs/sync/acquire/gpu us:",\n'
+     '        (unsigned long long)native_adreno_explicit_sync_stats[0],(unsigned long long)native_adreno_explicit_sync_stats[2]);\n'
+     '    unsigned more=0;\n'
+     '    for(unsigned i=0;i<16;++i) {\n'
+     '        const volatile uint64_t *c=native_adreno_client_time[i];\n'
+     '        if(!c[1])continue;\n'
+     '        if(n<0 || size_t(n)+280>cap) {++more;continue;}   /* a row is at most 110 bytes; keep room for the counts below */\n'
+     '        n+=snprintf(out+n,cap-size_t(n)," %u=%llu/%llu/%llu/%llu/%llu",i,(unsigned long long)c[0],(unsigned long long)c[1],\n'
+     '            (unsigned long long)c[2],(unsigned long long)c[3],(unsigned long long)c[4]);\n'
+     '    }\n'
+     '    if(n<0 || size_t(n)>=cap)return n;\n'
+     '    return n+snprintf(out+n,cap-size_t(n)," more=%u\\n opens=%u closes=%u busy=%u bad=%u grants=%u calls=%u last=%u/%#x attach=%#x props=%u names=%u reports=%u"\n'
      '        " foreign=%u/%#x\\n openers=%s,%s,%s readers=%s,%s,%s name_reader=%s starters=%s,%s,%s\\n report=%s\\n report2=%s\\n",\n'
-     '        d.opens,d.closes,d.busy,d.bad,d.grants,d.calls,d.last_selector,d.last_status,d.attach_status,d.property_reads,d.name_reads,d.reports,\n'
+     '        more,d.opens,d.closes,d.busy,d.bad,d.grants,d.calls,d.last_selector,d.last_status,d.attach_status,d.property_reads,d.name_reads,d.reports,\n'
      '        d.foreign_opens,d.foreign_type,d.opener[0],d.opener[1],d.opener[2],d.reader[0],d.reader[1],d.reader[2],d.name_reader,\n'
      '        d.starter[0],d.starter[1],d.starter[2],d.report,d.report2);\n}\n'),
 )
@@ -222,6 +253,7 @@ def patch_pong_adreno(adreno_source: Path) -> None:
         ('submit/NativeAdrenoSmmuContext.cpp', SMMUCTX_CPP_REPLACEMENTS),
         ('submit/NativeAdrenoIrq.cpp', IRQ_CPP_REPLACEMENTS),
         ('PongAdrenoAccelerator.cpp', ACCEL_CPP_REPLACEMENTS),
+        ('submit/NativeAdrenoSubmit.cpp', SUBMIT_CPP_REPLACEMENTS),
         ('submit/NativeAdrenoPublish.cpp', PUBLISH_CPP_REPLACEMENTS),
     ):
         target = root / rel

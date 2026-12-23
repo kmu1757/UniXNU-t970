@@ -132,6 +132,9 @@ NET_EDITS = (
      'if(a.auth_upper && (a.auth_upper & ~(0x8u | 0x400u | 0x1000u))) {memset(&a,0,sizeof(a));return EOPNOTSUPP;}'),
     ('static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };',
      'static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 52, 75, 76 };'),
+    # 12-22: 19 networks found and only 3 logged, so the log could not say whether 5 GHz ones were among them. Not above
+    # 24: the repeats answered from the cache while joined start at 24 to stay out of the log.
+    ('    if (gResultsShown < 3) {', '    if (gResultsShown < 24) {'),
 )
 NET_TAIL = ('\nextern "C" void pong_wifi_net_traffic(void);\n'
             'extern "C" void pong_wifi_net_traffic(void) {\n'
