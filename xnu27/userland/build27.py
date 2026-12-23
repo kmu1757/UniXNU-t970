@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Build the iPadOS 27.3.1 (24C101) versions of the user-space pieces: UI adapter + touch + sensors, audio plug-in, codec adapter.
+"""Build the iPadOS 27.3.1 (24C101) versions of the user-space pieces: UI adapter + touch + sensors, audio plug-in, codec adapter,
+and for arm64 the init (static, no arm64e form).
 
   build27.py --out DIR [--arch arm64|arm64e]   needs Xcode (macOS)
   build27.py --out DIR --sources               write only the edited audio sources, on any computer: the check that the edits still fit
 
 The files in userland/ are not changed: the audio sources get their 27 edits in DIR/src. The recipes are those of userland/build-ipados18.py
-(compile_ui, compile_audio) and scripts/build-pong-audio-codecs.py. For arm64e the PAC instructions must be replaced afterwards (pac27);
-that is not done here. No Apple file is needed or read besides the public SDK.
+(compile_ui, compile_audio, compile_init) and scripts/build-pong-audio-codecs.py. For arm64e the PAC instructions must be replaced
+afterwards (pac27); that is not done here. No Apple file is needed or read besides the public SDK.
 """
 import argparse
 import plistlib
@@ -83,8 +84,8 @@ def main():
         print('+', *command, flush=True)
         subprocess.run(command, check=True)
 
-    def sign(path):
-        subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', str(path)], check=True)
+    def sign(path, *options):
+        subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', *map(str, options), str(path)], check=True)
 
     ui = out / 'libpong-ui27.dylib'
     cc(ui, '-Oz', '-fblocks', '-dynamiclib', '-Wl,-dead_strip', '-install_name', '/pong/libpong-ui27.dylib', '-I', OLD,
@@ -114,8 +115,15 @@ def main():
     cc(codecs, '-Os', '-dynamiclib', '-install_name', '/pong/libpong-audio-codecs27.dylib', '-I', OLD, '-framework', 'AudioToolbox',
        src / 'audio_codecs18.c')
     sign(codecs)
+    built = [ui, bundle / 'PongAudio', codecs]
+    if a.arch == 'arm64':
+        init, mini = out / 'init', OLD / 'libmini'
+        cc(init, '-Os', '-static', '-nostdlib', '-ffreestanding', '-fno-stack-protector', '-fno-stack-check', '-fno-builtin', '-I', mini,
+           '-Wl,-e,_start', '-Wl,-pagezero_size,0x100000000', mini / 'start.S', mini / 'mini.c', HERE / 'init27.c')
+        sign(init, '--entitlements', OLD / 'init-entitlements.plist')
+        built.append(init)
     shutil.rmtree(out / 'sdk-headers')
-    for path in (ui, bundle / 'PongAudio', codecs):
+    for path in built:
         subprocess.run(['file', str(path)], check=True)
 
 
