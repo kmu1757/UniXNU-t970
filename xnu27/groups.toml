@@ -4,7 +4,7 @@
 
 [expect]
 base = 98
-existing = 104
+existing = 105
 new = 84
 keep_base = 2
 
@@ -103,6 +103,7 @@ existing = [
     "osfmk/ipc/ipc_kmsg.c",
     "osfmk/ipc/mach_port.c",
     "osfmk/kern/ast.c",
+    "osfmk/kern/debug.c",
     "osfmk/kern/exception.c",
     "osfmk/kern/kpc.h",
     "osfmk/kern/printf.c",

@@ -97,6 +97,38 @@ index 4bfc59a69f1f4b30b62c77d8f28f2fe5109f3cd1..16b6cf42bf12b3efeedecc152207589a
  	}
  
  	if (reasons & AST_RESET_PCS) {
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index a12adc8214392a64952ae6fbba6dc16e9f071b1c..f81c6d3ac0928670c72fd15b69bc2a6b88b527d0 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -274,6 +274,7 @@ void panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args,
+     unsigned long panic_caller, const char *panic_initiator) __dead2 __printflike(1, 0);
+ static void kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags);
+ void panic_spin_forever(void) __dead2;
++extern void pong_panic_restart(void) __attribute__((weak_import));   /* bsd/dev/pong_buttons.c */
+ void panic_stackshot_release_lock(void);
+ extern void PE_panic_hook(const char*);
+ extern int sync_internal(void);
+@@ -1370,6 +1371,9 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++	if (pong_panic_restart) {
++		pong_panic_restart();
++	}
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+@@ -1668,6 +1672,9 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 		}
+ 	}
+ 
++	if (pong_panic_restart) {
++		pong_panic_restart();
++	}
+ #if defined(__arm64__)
+ 	if (PE_i_can_has_debugger(NULL) && panicDebugging) {
+ 		/*
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 index 29d7dbe745fa76dad1d6264244539adb534cebed..011a7927910146970dd401d49ecb6369a9d09502 100644
 --- a/osfmk/kern/exception.c

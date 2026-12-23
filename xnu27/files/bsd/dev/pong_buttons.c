@@ -558,6 +558,17 @@ void pong_power_down(int howto)
     pmsg_log("[PONG_PWR] PS_HOLD dropped, still running\n");
 }
 
+/* pong_panic_restart=1: a panic restarts the board instead of waiting for a hand on the keys. The mapping is made at
+ * boot, a panic cannot make one. Without the argument this returns and the panic screen stays, as before. */
+static vm_offset_t panic_pshold;
+void pong_panic_restart(void);
+void pong_panic_restart(void)
+{
+    if (!panic_pshold) return;
+    pmsg_log("[PONG_PWR] panic: dropping PS_HOLD\n");
+    wr(panic_pshold, 0);
+}
+
 static void shutdown_failsafe_fire(thread_call_param_t howto, __unused thread_call_param_t p1)
 {
     pmsg_log("[PONG_PWR] shutdown stalled after the data volume was unmounted\n");
@@ -588,6 +599,10 @@ void pong_buttons_init(void)
     bool parsed = PE_parse_boot_argn("pong_buttons", &buttons_mask, sizeof(buttons_mask));
     (void)PE_parse_boot_argn("pong_buttons_delay", &buttons_delay_seconds, sizeof(buttons_delay_seconds));
     if (buttons_delay_seconds > 30) buttons_delay_seconds = 30;
+    uint32_t panic_restart = 0;
+    if (PE_parse_boot_argn("pong_panic_restart", &panic_restart, sizeof(panic_restart)) && panic_restart == 1) {
+        panic_pshold = ml_io_map(0x0c264000UL, 0x1000);
+    }
     if (!parsed || (buttons_mask & 3) == 0) return;
     if (buttons_init_started) return;
     buttons_init_started = true;
