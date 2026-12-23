@@ -7,7 +7,8 @@
  * surfaces of its layers into that memory, and "vsync" is a timer.
  *
  * The protocol (selectors and the layout of the swap request) was worked out from the
- * 22H374 user-space interface. Everything not implemented is logged once.
+ * 22H374 user-space interface, and compared with that of 24C101 (iPadOS 27.3.1): where the two
+ * differ, the size of a request says which one it is. Everything not implemented is logged once.
  */
 
 #include <pexpert/arm64/board_config.h>
@@ -76,6 +77,7 @@ enum {
 	kFBMethodRequestPowerChange     = 12,
 	kFBMethodSwapSignal             = 20,
 	kFBMethodSetDisplayDevice       = 22,
+	kFBMethodSetDigitalOutMode      = 23,           /* in: colour, timing identifier */
 	kFBMethodSetWhiteOnBlackMode    = 19,           /* (19, 51, 54, 55: _kern_* / IOMobileFramebuffer* of 22H374, z116) */
 	kFBMethodGetDigitalOutState     = 25,
 	kFBMethodGetDotPitch            = 28,
@@ -109,8 +111,57 @@ enum {
 #define SWAP_LAYERS_CLEARED     0x150
 #define SWAP_LAYERS             4
 
+/*
+ * 24C101 sends 0x830 bytes. It put 0x40 bytes in before the ID, and everything from the ID to the
+ * transforms (0x15c, here 0x19c) moved by just that, four layers still: its request is read with
+ * the offsets above from 0x40 bytes on. What comes after the transforms moved by other amounts --
+ * nothing here reads it. Any other size is a format nobody looked at: refused.
+ */
+#define SWAP_SIZE_27            0x830
+#define SWAP_SHIFT_27           0x40
+static_assert(SWAP_SHIFT_27 + SWAP_SIZE <= SWAP_SIZE_27, "a shifted 27 request holds a whole SWAP_SIZE");
+
+/* Where the offsets above count from in a swap request of this size; -1: not a size we know. */
+static inline int
+swapShift(uint32_t size)
+{
+	return size == SWAP_SIZE ? 0 : size == SWAP_SIZE_27 ? SWAP_SHIFT_27 : -1;
+}
+
+/*
+ * The current mode is block 0x40 of 22H374 and 0x41 of 24C101, 0x2c bytes both times. (The blocks
+ * after it moved as well: 0x48 and 0x4a are 0x4a and 0x4c in 24C101.)
+ */
+#define BLOCK_MODE              0x40
+#define BLOCK_MODE_27           0x41
+#define BLOCK_MODE_SIZE         0x2c
+
+/*
+ * A request of a size nobody looked at, refused: said once for every size, and for eight of them at
+ * most -- whoever sends sizes in turn does not fill the log.
+ */
+static void
+refusedSize(uint32_t selector, uint32_t size)
+{
+	static volatile UInt32 seen[8];
+	const UInt32 key = selector << 16 | (size & 0xffff);    /* (never 0: no selector here is) */
+
+	for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
+		if (seen[i] == 0 && OSCompareAndSwap(0, key, &seen[i])) {
+			IOLog("MiniIOMobileFramebuffer: selector %u with a structure of %u bytes: size not known, refused\n", selector, size);
+			return;
+		}
+		if (seen[i] == key) {
+			return;
+		}
+	}
+}
+
+/* 22H374 has the notification types 0 to 6, 24C101 0 to 11; the refresh is 5 in both, and the only
+ * one ever sent. (7, buffers released, is asked for only of a display with the property
+ * SupportRelbufInfoCb: do not publish that without sending it.) */
 #define kFBNotifyVSync          5
-#define kFBNotifyTypes          8
+#define kFBNotifyTypes          12
 #define kFBRefreshHz            120                     /* Pong NT37705; fb_hz may select a lower mode */
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
@@ -1382,7 +1433,7 @@ setNumber(OSDictionary * dict, const char * key, uint64_t value)
  * The modes of the display, the way CoreAnimation reads them (the properties TimingElements
  * and ColorElements; without a mode it draws nothing). One timing, the panel's size at
  * 60 Hz (boot-arg fb_hz=N: at N), with one colour mode, 8-bit RGB. The identifiers are what "the current mode"
- * (block 0x40) answers with.
+ * (block 0x40; 0x41 for 24C101) answers with.
  */
 #define kFBTimingID     1
 #define kFBColorID      1
@@ -2427,6 +2478,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
 	bool                    fVSyncRunning;
 	bool                    fClosed;
+	bool                    f27;                    /* this client made a request only 24C101 makes */
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
 	void vsync(void);
@@ -2753,6 +2805,23 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (args->scalarInputCount != 1) return kIOReturnBadArgument;
 		return in[0] == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
 
+	case kFBMethodSetDigitalOutMode:
+		/*
+		 * 24C101 (IOMFBDisplay::update_framebuffer_locked) goes on as soon as this returns: no
+		 * notification of a finished mode change is waited for. But an error here aborts the window
+		 * server, for a built-in display in any hotplug state but 0. By its code it does not come
+		 * here for a display with one timing, as this one is; if it does, the one mode there is, is
+		 * set already. For 22H374 this stays what it was: not implemented. Whoever comes here with a
+		 * mode has asked for the current one or swapped before, which is how f27 is known by now.
+		 */
+		if (!f27) {
+			break;
+		}
+		if (args->scalarInputCount != 2) {
+			return kIOReturnBadArgument;
+		}
+		return in[0] == kFBColorID && in[1] == kFBTimingID ? kIOReturnSuccess : kIOReturnUnsupported;
+
 	case kFBMethodGetDisplayArea:
 		/* 22H374 expects an eight-byte CGFloat, not width/height integers.
 		 * No physical-area ABI is advertised by the boot framebuffer. Let
@@ -2780,11 +2849,18 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapEnd:
-		if (args->structureInput == NULL || args->structureInputSize < SWAP_SIZE) {
-			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
-			return kIOReturnBadArgument;
+		{
+			const int shift = swapShift(args->structureInputSize);
+
+			if (args->structureInput == NULL || shift < 0) {
+				refusedSize(selector, args->structureInputSize);
+				return kIOReturnBadArgument;
+			}
+			if (shift != 0) {
+				f27 = true;
+			}
+			return fOwner->present((const uint8_t *) args->structureInput + shift);
 		}
-		return fOwner->present((const uint8_t *) args->structureInput);
 
 	case kFBMethodSwapWait:
         if(args->scalarInputCount!=3 || args->scalarInput[0]>UINT32_MAX)return kIOReturnBadArgument;
@@ -2832,7 +2908,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		/* Only the actual current mode exists here. In 20G81, accepting
 		 * block 0x4d advertises gamut-remap hardware even if its data are
 		 * all zero. Leave unsupported color/other blocks unavailable. */
-		if (in[0] != 0x40) return kIOReturnUnsupported;
+		if (in[0] == BLOCK_MODE_27) {
+			if (args->structureOutputSize != BLOCK_MODE_SIZE) {
+				refusedSize(selector, args->structureOutputSize);
+				return kIOReturnUnsupported;
+			}
+			f27 = true;
+		} else if (in[0] != BLOCK_MODE) {
+			return kIOReturnUnsupported;
+		}
 		if (args->structureOutputSize < 12) return kIOReturnBadArgument;
 		bzero(args->structureOutput, args->structureOutputSize);
 		{
