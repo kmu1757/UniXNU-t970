@@ -1,0 +1,121 @@
+name: userland-27
+
+# iPadOS 27.3.1 (24C101) versions of the user-space pieces: xnu27/userland/. Public sources and SDKs only: no IPSW, no Apple binaries, no
+# device. GitHub offers a manual run only for a workflow on the default branch, so on ios27-user a push that touches these files starts it;
+# the slow Metal job then needs [metal] in the commit message.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios27-user]
+    paths: ["xnu27/userland/**", ".github/workflows/userland-27.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: userland-27-${{ github.sha }}
+
+env:
+  # the pins of metal-userland.yml
+  MESA_PIN: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  M2V_PIN: 624bab3918de5b978e1101517abca2b4fa426565
+
+jobs:
+  libraries:
+    runs-on: macos-15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, arm64e]
+    steps:
+      - uses: actions/checkout@v4
+      - name: UI adapter, audio plug-in, codec adapter
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          python3 xnu27/userland/build27.py --out out --arch ${{ matrix.arch }}
+          (cd out && find . -type f -not -path './src/*' -exec shasum -a 256 {} + | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-27-${{ matrix.arch }}
+          path: out
+          if-no-files-found: error
+
+  metal:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[metal]')
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: submodules (PongMetal, PongAdreno) and the 27 edits
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 50 drivers/PongMetal drivers/PongAdreno
+          python3 scripts/patch_pong_metal_t970.py .
+          python3 xnu27/userland/patch_metal27.py .
+          # the builders say 22H374 (the variant switch); only the object size they compare and report differs
+          cp kits/PongPlatform24/build-support/merged-scripts/build-pong-{turnip,metal-bridge,metal-plugin}.py scripts/
+          sed -i '' "s/600 if a.guest_build=='22H374'/640 if a.guest_build=='22H374'/" scripts/build-pong-metal-{bridge,plugin}.py
+          test "$(cat scripts/build-pong-metal-{bridge,plugin}.py | grep -c "640 if a.guest_build=='22H374'")" = 2
+      - name: toolchain
+        run: |
+          set -euo pipefail
+          # Xcode's flex, not Homebrew's (see metal-userland.yml)
+          brew install bison ninja glslang llvm@18 || true
+          echo "PONG_LLVM_AS=$(brew --prefix llvm@18)/bin/llvm-as" >> "$GITHUB_ENV"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q meson mako pyyaml packaging
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-ios
+      - name: fetch pinned sources
+        run: |
+          set -euo pipefail
+          fetch() { # dir url pin [fallback-url]
+            git init -q "$1"
+            git -C "$1" remote add origin "$2"
+            if ! git -C "$1" fetch -q --depth 1 origin "$3"; then
+              test -n "${4:-}" && git -C "$1" remote set-url origin "$4" && git -C "$1" fetch -q --depth 1 origin "$3"
+            fi
+          }
+          fetch "$RUNNER_TEMP/mesa-src" https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_PIN" https://github.com/mesa3d/mesa.git
+          fetch "$RUNNER_TEMP/m2v-src" https://github.com/steelbrain/metal2vulkan.git "$M2V_PIN"
+          python3 scripts/prepare-pong-mesa.py --repository "$RUNNER_TEMP/mesa-src" --out "$RUNNER_TEMP/mesa"
+          python3 scripts/patch_mesa_a6xx_gmem_swap.py "$RUNNER_TEMP/mesa"
+          python3 scripts/prepare-pong-metal-parity.py --repository "$RUNNER_TEMP/m2v-src" --out "$RUNNER_TEMP/m2v"
+      - name: metal2vulkan bridge
+        run: |
+          set -euo pipefail
+          python3 scripts/build-pong-metal-bridge.py --translator "$RUNNER_TEMP/m2v" --guest-build 22H374 --output-dir out/bridge \
+            || { tail -200 out/bridge/cargo-build.log 2>/dev/null; tail -100 out/bridge/link.log 2>/dev/null; exit 1; }
+      - name: Turnip
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          python3 scripts/build-pong-turnip.py --mesa "$RUNNER_TEMP/mesa" --abi-directory drivers/PongAdreno/submit \
+            --tools-directory "$RUNNER_TEMP/tools" --venv "$RUNNER_TEMP/venv" --output-dir out/turnip --guest-build 22H374 \
+            || { tail -150 out/turnip/configure.log; tail -200 out/turnip/build.log 2>/dev/null; exit 1; }
+      - name: plugin bundle
+        run: |
+          set -euo pipefail
+          python3 scripts/build-pong-metal-plugin.py --bridge-directory out/bridge --guest-build 22H374 \
+            --turnip-library out/turnip/src/freedreno/vulkan/libvulkan_freedreno.dylib --output-dir out/metal
+          file out/metal/PongAdrenoMetal.bundle/*
+          shasum -a 256 out/metal/PongAdrenoMetal.bundle/* | tee out/metal/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pong-metal-24C101
+          path: |
+            out/metal
+            out/turnip/build-report.json
+            out/bridge/build-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: userland-27-metal-logs
+          path: out/**/*.log
+          if-no-files-found: ignore
