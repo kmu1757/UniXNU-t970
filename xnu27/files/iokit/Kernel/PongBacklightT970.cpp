@@ -68,6 +68,7 @@ class T970Backlight : public IOService {
 	uint32_t level = 1029;   /* the last value CoreBrightness asked for; never written at boot */
 
 	void publishLevel();
+	void publishCalibration();
 public:
 	bool start(IOService *provider) override;
 	IOReturn setProperties(OSObject *properties) override;
@@ -97,6 +98,43 @@ T970Backlight::publishLevel()
 	OSSafeReleaseNULL(value);
 }
 
+/*
+ * CoreBrightness of 27 reads curve[0] of a curve it does not have when the service has no
+ * backlight-calibration-parameters, and gives the display up without backlight-marketing-table.
+ * The numbers are the limits CoreBrightness itself falls back to (5, 140 and 400 nits, 16.16
+ * fixed point), not a measurement of this panel.
+ */
+void
+T970Backlight::publishCalibration()
+{
+	static const struct { const char *key; uint32_t nits; } limits[] = {
+		{"lMinProduct", 5}, {"lMidProduct", 140}, {"lMaxProduct", 400},
+		{"lMinPanel", 5}, {"lMidPanel", 140}, {"lMaxPanel", 400},
+	};
+	uint32_t curve[17];
+	OSDictionary *calibration = OSDictionary::withCapacity(6);
+
+	for (uint32_t i = 0; i < 17; i++) {
+		curve[i] = (5u << 16) + (395u << 8) * i * i;   /* 5 to 400 nits */
+	}
+	OSData *marketing = OSData::withBytes(curve, sizeof(curve));
+
+	for (unsigned i = 0; calibration && i < sizeof(limits) / sizeof(limits[0]); i++) {
+		OSNumber *number = OSNumber::withNumber((uint64_t)limits[i].nits << 16, 32);
+
+		if (number) {
+			calibration->setObject(limits[i].key, number);
+		}
+		OSSafeReleaseNULL(number);
+	}
+	if (calibration && marketing) {
+		setProperty("backlight-calibration-parameters", calibration);
+		setProperty("backlight-marketing-table", marketing);
+	}
+	OSSafeReleaseNULL(calibration);
+	OSSafeReleaseNULL(marketing);
+}
+
 bool
 T970Backlight::start(IOService *provider)
 {
@@ -118,6 +156,7 @@ T970Backlight::start(IOService *provider)
 	 * description. The adapter only installs when this exact string is present. */
 	setProperty("PongPanel", "NT37705 Visionox / SM8475 DSI0");
 	publishLevel();
+	publishCalibration();
 	registerService();
 	IOLog("T970Backlight: DCS service ready (pong_backlight=1), level=%u\n", level);
 	return true;
