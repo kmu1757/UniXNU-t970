@@ -90,8 +90,24 @@ struct minisurf_shared {
 	uint8_t  displayable;                   /* 0x2d */
 	uint8_t  sysMemOnly;                    /* 0x2e */
 	uint8_t  reserved2f;
-	uint8_t  attachments[0x74];             /* 0x30 the 22H374 bulk attachments; YCbCr matrix at +0x3a */
+	/* The bulk attachments follow, where the user space that booted reads them: MiniIOSurface::attachments(). */
 };
+
+/*
+ * The bulk attachments as one version of IOSurface.framework has them: a fixed structure at a fixed place in the
+ * shared page, and the request that sets it (the structure padded to 8 bytes, its size, a mask of the fields that
+ * changed, the surface number). 22H374 and 24C101 agree on the first 18 fields. 24C101 adds four at the end, and
+ * its page has a 4-byte field before them, whose first byte isMemoryRegionUsed reads and which stays 0 here.
+ */
+struct minisurf_attachment_abi {
+	uint32_t request;                       /* bytes of the request */
+	uint32_t at;                            /* of the structure in the shared page */
+	uint32_t bytes;                         /* of the structure */
+	uint32_t fields;                        /* bits of the mask */
+};
+
+/* The page is shared by every client, so there is one layout per boot: that of the user space that runs. */
+const struct minisurf_attachment_abi * minisurfAttachmentAbi(void);
 
 struct minisurf_aux {
 	uint64_t timestamps[5];                 /* 22H374 accepts indices 0 through 4 */
@@ -140,6 +156,11 @@ public:
 	shared(void) const
 	{
 		return (struct minisurf_shared *) kbase;
+	}
+	uint8_t *
+	attachments(void) const
+	{
+		return kbase + minisurfAttachmentAbi()->at;
 	}
 	struct minisurf_aux *
 	aux(void) const

@@ -37,7 +37,7 @@
 
 static_assert(sizeof(struct minisurf_plane) == 0x80, "plane layout");
 static_assert(sizeof(struct minisurf_result) == 0x68, "result layout");
-static_assert(offsetof(struct minisurf_shared, attachments) == 0x30, "shared layout");
+static_assert(sizeof(struct minisurf_shared) == 0x30, "shared layout");
 static_assert(offsetof(struct minisurf_shared, wiringAssertionCount) == 0x24, "22H374 wiring count");
 static_assert(offsetof(struct minisurf_aux, detachModeCode) == 0x28, "22H374 detach state");
 
@@ -114,19 +114,40 @@ enum {
 	kSurfaceTrapRelease             = 5,
 	kSurfaceTrapRemoveCoreVideoBridgedValues = 8,
 	kSurfaceTrapRemoveBulkAttachments = 9,
-	kSurfaceTrapCount                = 10
+	/* 24C101 only: signal an event (selector 42 in 22H374), append to and prune a surface's transaction list */
+	kSurfaceTrapSignalEvent         = 10,
+	kSurfaceTrapAppendTransaction   = 11,
+	kSurfaceTrapPruneTransactionList = 12,
+	kSurfaceTrapCount                = 13,
+	kSurfaceTrapCount18              = 10
 };
 
-/* 22H374 bulk-attachment dirty-mask bits. Shared by set and remove. */
+/* Bulk-attachment dirty-mask bits, shared by set and remove: 22H374 has the first 18, 24C101 all 22. */
 static const struct {
 	uint8_t from, to;
 } kSurfaceAttachmentFields[] = {
 	{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 }, { 0x39, 0x3a }, { 0x3a, 0x3b },
 	{ 0x3b, 0x3c }, { 0x3c, 0x3d }, { 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 }, { 0x40, 0x58 },
 	{ 0x58, 0x5c }, { 0x5c, 0x64 }, { 0x64, 0x65 }, { 0x68, 0x70 }, { 0x70, 0x74 }, { 0x65, 0x66 },
+	{ 0x66, 0x67 }, { 0x74, 0x80 }, { 0x80, 0x82 }, { 0x82, 0x84 },
 };
-#define MINISURF_ATTACHMENT_MASK ((1ULL << 18) - 1)
+#define MINISURF_ATTACHMENT_YCBCR 0x3a          /* the YCbCr matrix, which has a selector of its own as well */
 #define MINISURF_VALUE_HEADER 12u
+#define MINISURF_REQUEST_MAX    (32u << 20)     /* out-of-line request; one serialized object is below 16 MB */
+
+static const struct minisurf_attachment_abi kSurfaceAttachments18 = { 0x90, 0x30, 0x74, 18 };
+static const struct minisurf_attachment_abi kSurfaceAttachments27 = { 0xa0, 0x34, 0x84, 22 };
+static_assert(sizeof(kSurfaceAttachmentFields) / sizeof(kSurfaceAttachmentFields[0]) == 22, "24C101 attachment fields");
+static_assert(0x34 + 0x84 <= MINISURF_AUX_OFFSET, "the attachments end before the aux structure");
+
+/* Whether this boot runs the 27 user space (launchd is arm64e) and not 18.7: bsd/kern/kern_exec.c. */
+extern "C" bool pong_user_is_27(void);
+
+const struct minisurf_attachment_abi *
+minisurfAttachmentAbi(void)
+{
+	return pong_user_is_27() ? &kSurfaceAttachments27 : &kSurfaceAttachments18;
+}
 
 #define kSurfaceLockReadOnly    1u
 
@@ -1071,7 +1092,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
 
-	task_t                          fTask;
+	task_t                          fTask;                  /* retained: see initWithTask() */
 	struct { MiniIOSurface *surface; uint32_t writers; } fGpuHolds[256];
 	IOReturn gpuHandoff(IOExternalMethodArguments *args);
 	void abandonGpuHolds(void);
@@ -1106,6 +1127,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn trapRelease(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn trapRemoveCoreVideoBridgedValues(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn trapRemoveBulkAttachments(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+	IOReturn trapUnsupported(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut);
 	IOReturn useCountCommon(uint32_t sid, uint32_t category, int delta);
 
@@ -1130,6 +1152,8 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void * securityID, UInt
 	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
 		return false;
 	}
+	/* The connection can be sent to another process, which may call on it after its maker is gone. */
+	task_reference(owningTask);
 	fTask = owningTask;
 	return true;
 }
@@ -1149,6 +1173,9 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	fTraps[kSurfaceTrapRelease].func = (IOTrap) & IOSurfaceRootUserClient::trapRelease;
 	fTraps[kSurfaceTrapRemoveCoreVideoBridgedValues].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveCoreVideoBridgedValues;
 	fTraps[kSurfaceTrapRemoveBulkAttachments].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulkAttachments;
+	fTraps[kSurfaceTrapSignalEvent].func = (IOTrap) & IOSurfaceRootUserClient::trapUnsupported;
+	fTraps[kSurfaceTrapAppendTransaction].func = (IOTrap) & IOSurfaceRootUserClient::trapUnsupported;
+	fTraps[kSurfaceTrapPruneTransactionList].func = (IOTrap) & IOSurfaceRootUserClient::trapUnsupported;
 	for (unsigned i = 0; i < kSurfaceTrapCount; i++) {
 		fTraps[i].object = this;
 	}
@@ -1186,6 +1213,10 @@ IOSurfaceRootUserClient::free(void)
 		fRefs = NULL;
 	}
 	OSSafeReleaseNULL(fCoreVideoKeys);
+	if (fTask != TASK_NULL) {
+		task_deallocate(fTask);
+		fTask = TASK_NULL;
+	}
 	IOUserClient::free();
 }
 
@@ -1370,6 +1401,41 @@ IOSurfaceRootUserClient::methodInit(IOExternalMethodArguments * args)
 	return kIOReturnSuccess;
 }
 
+/*
+ * A request that came out of line, copied once (IOFreeData() what this returns). Never parse a mapping of the
+ * client's memory: another of its threads can take away the NUL that ends a key, or change a length, after the
+ * check. The copy is aligned as well; the parser refuses a buffer that is not.
+ */
+static uint8_t *
+requestCopy(IOMemoryDescriptor * from, size_t * size, IOReturn * error)
+{
+	uint64_t length = from->getLength();
+	uint8_t * data;
+
+	if (length == 0 || length > MINISURF_REQUEST_MAX) {
+		*error = kIOReturnBadArgument;
+		return NULL;
+	}
+	data = (uint8_t *) IOMallocData((vm_size_t) length);
+	if (data == NULL) {
+		*error = kIOReturnNoMemory;
+		return NULL;
+	}
+	*error = from->prepare();
+	if (*error == kIOReturnSuccess) {
+		if (from->readBytes(0, data, (IOByteCount) length) != length) {
+			*error = kIOReturnVMError;
+		}
+		from->complete();
+	}
+	if (*error != kIOReturnSuccess) {
+		IOFreeData(data, (vm_size_t) length);
+		return NULL;
+	}
+	*size = (size_t) length;
+	return data;
+}
+
 /* The serialized object in a request, or NULL. */
 static OSObject *
 unserialize(const uint8_t * data, size_t size)
@@ -1384,7 +1450,7 @@ IOReturn
 IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 {
 	IOReturn ret;
-	IOMemoryMap * inMap = NULL;
+	uint8_t * copied = NULL;
 	const uint8_t * in = (const uint8_t *) args->structureInput;
 	size_t inSize = args->structureInputSize;
 	OSObject * obj;
@@ -1400,15 +1466,15 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	if (args->scalarInput[0] != 0) return kIOReturnUnsupported;
 
 	if (args->structureInputDescriptor != NULL) {
-		inMap = args->structureInputDescriptor->map(kIOMapReadOnly);
-		if (inMap == NULL) {
-			return kIOReturnNoMemory;
+		in = copied = requestCopy(args->structureInputDescriptor, &inSize, &ret);
+		if (copied == NULL) {
+			return ret;
 		}
-		in = (const uint8_t *) inMap->getVirtualAddress();
-		inSize = inMap->getLength();
 	}
 	obj = unserialize(in, inSize);
-	OSSafeReleaseNULL(inMap);
+	if (copied != NULL) {
+		IOFreeData(copied, inSize);
+	}
 	props = OSDynamicCast(OSDictionary, obj);
 	if (props == NULL) {
 		OSSafeReleaseNULL(obj);
@@ -1845,24 +1911,30 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 IOReturn
 IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inSize)
 {
+	const struct minisurf_attachment_abi * abi = minisurfAttachmentAbi();
 	uint64_t size, mask;
 	uint32_t sid;
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnNotFound;
 
-	/* 22H374 sends 0x74 bytes of attachments in a padded 0x78-byte
-	 * region, followed by size, dirty mask and surface ID. The old
-	 * 0x88-byte request reads colour metadata as its size and ID. */
-	if (inSize != 0x90) {
+	/* Only the request of the user space that runs: in another one, colour metadata would be read as size and ID. */
+	if (inSize != abi->request) {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			IOLog("MiniIOSurface: attachment request of %#lx bytes refused, this user space sends %#x\n",
+			    (unsigned long) inSize, abi->request);
+		}
 		return kIOReturnBadArgument;
 	}
-	memcpy(&size, in + 0x78, sizeof(size));
-	memcpy(&mask, in + 0x80, sizeof(mask));
-	memcpy(&sid, in + 0x88, sizeof(sid));
-	if (size > 0x74 || (mask & ~MINISURF_ATTACHMENT_MASK)) {
+	memcpy(&size, in + abi->request - 0x18, sizeof(size));
+	memcpy(&mask, in + abi->request - 0x10, sizeof(mask));
+	memcpy(&sid, in + abi->request - 0x08, sizeof(sid));
+	if (size > abi->bytes || (mask >> abi->fields) != 0) {
 		return kIOReturnBadArgument;
 	}
-	for (unsigned i = 0; i < 18; i++) {
+	for (unsigned i = 0; i < abi->fields; i++) {
 		if ((mask & (1ULL << i)) && kSurfaceAttachmentFields[i].to > size) {
 			return kIOReturnBadArgument;
 		}
@@ -1870,9 +1942,9 @@ IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inS
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
 	if (ref != NULL) {
-		uint8_t * attachments = ref->surface->shared()->attachments;
+		uint8_t * attachments = ref->surface->attachments();
 
-		for (unsigned i = 0; i < 18; i++) {
+		for (unsigned i = 0; i < abi->fields; i++) {
 			if (mask & (1ULL << i)) {
 				const auto & field = kSurfaceAttachmentFields[i];
 				memcpy(attachments + field.from, in + field.from, field.to - field.from);
@@ -2003,7 +2075,7 @@ IOSurfaceRootUserClient::pongExternalMethod(uint32_t selector, IOExternalMethodA
 {
 	const uint8_t * in = (const uint8_t *) args->structureInput;
 	size_t inSize = args->structureInputSize;
-	IOMemoryMap * inMap = NULL;
+	uint8_t * copied = NULL;
 	struct minisurf_client_ref * ref;
 	IOReturn ret;
 
@@ -2028,12 +2100,10 @@ IOSurfaceRootUserClient::pongExternalMethod(uint32_t selector, IOExternalMethodA
 	case kSurfaceMethodSetBulkAttachments:
 	case kSurfaceMethodSetCoreVideoBridgedKeys:
 		if (args->structureInputDescriptor != NULL) {
-			inMap = args->structureInputDescriptor->map(kIOMapReadOnly);
-			if (inMap == NULL) {
-				return kIOReturnNoMemory;
+			in = copied = requestCopy(args->structureInputDescriptor, &inSize, &ret);
+			if (copied == NULL) {
+				return ret;
 			}
-			in = (const uint8_t *) inMap->getVirtualAddress();
-			inSize = inMap->getLength();
 		}
 		if (in == NULL) {
 			ret = kIOReturnBadArgument;
@@ -2048,7 +2118,9 @@ IOSurfaceRootUserClient::pongExternalMethod(uint32_t selector, IOExternalMethodA
 		} else {
 			ret = methodSetBulkAttachments(in, inSize);
 		}
-		OSSafeReleaseNULL(inMap);
+		if (copied != NULL) {
+			IOFreeData(copied, inSize);
+		}
 		return ret;
 
 	case kSurfaceMethodSetPurgeable:                /* in: surface, new state; out: old state */
@@ -2091,7 +2163,7 @@ IOSurfaceRootUserClient::pongExternalMethod(uint32_t selector, IOExternalMethodA
 		IOLockLock(gSurfaceLock);
 		ref = findRef((uint32_t) args->scalarInput[0], false);
 		if (ref != NULL) {
-			ref->surface->shared()->attachments[0x3a] = (uint8_t) args->scalarInput[1];
+			ref->surface->attachments()[MINISURF_ATTACHMENT_YCBCR] = (uint8_t) args->scalarInput[1];
 		}
 		IOLockUnlock(gSurfaceLock);
 		return ref ? kIOReturnSuccess : kIOReturnNotFound;
@@ -2153,7 +2225,8 @@ IOSurfaceRootUserClient::pongExternalMethod(uint32_t selector, IOExternalMethodA
 IOExternalTrap *
 IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService ** targetP, UInt32 index)
 {
-	if (index >= kSurfaceTrapCount || fTraps[index].func == NULL) {
+	/* XNU calls a trap it is given no function for a success, so the ones 24C101 added have to be refused by one. */
+	if (index >= (pong_user_is_27() ? kSurfaceTrapCount : kSurfaceTrapCount18) || fTraps[index].func == NULL) {
 		return NULL;
 	}
 	*targetP = this;
@@ -2189,16 +2262,33 @@ IOSurfaceRootUserClient::useCountCommon(uint32_t sid, uint32_t category, int del
 	return ret;
 }
 
+/*
+ * Traps 10 to 12: nothing here keeps events or transaction lists. IOSurface.framework passes the error on;
+ * a success would leave somebody waiting for an event that never comes.
+ */
+IOReturn
+IOSurfaceRootUserClient::trapUnsupported(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	static bool said;
+
+	if (!said) {
+		said = true;
+		IOLog("MiniIOSurface: surface events and transaction lists (traps 10 to 12) are not implemented\n");
+	}
+	return kIOReturnUnsupported;
+}
+
 IOReturn
 IOSurfaceRootUserClient::trapRemoveBulkAttachments(void * p1, void * p2, void *, void *, void *, void *)
 {
+	const struct minisurf_attachment_abi * abi = minisurfAttachmentAbi();
 	uint64_t mask = (uintptr_t) p2;
-	if (mask & ~MINISURF_ATTACHMENT_MASK) return kIOReturnBadArgument;
+	if ((mask >> abi->fields) != 0) return kIOReturnBadArgument;
 	IOLockLock(gSurfaceLock);
 	struct minisurf_client_ref * ref = findRef((uint32_t) (uintptr_t) p1, false);
 	if (ref != NULL) {
-		uint8_t * attachments = ref->surface->shared()->attachments;
-		for (unsigned i = 0; i < 18; i++) {
+		uint8_t * attachments = ref->surface->attachments();
+		for (unsigned i = 0; i < abi->fields; i++) {
 			if (mask & (1ULL << i)) {
 				const auto & field = kSurfaceAttachmentFields[i];
 				bzero(attachments + field.from, field.to - field.from);
@@ -2227,7 +2317,7 @@ IOSurfaceRootUserClient::trapRemoveCoreVideoBridgedValues(void * p1, void * p2, 
 			ret = s->replaceValues(replacement);
 			replacement->release();
 			if (ret == kIOReturnSuccess) {
-				bzero(s->shared()->attachments, sizeof(s->shared()->attachments));
+				bzero(s->attachments(), minisurfAttachmentAbi()->bytes);
 				seed = s->shared()->valuesSeed;
 			}
 		}
