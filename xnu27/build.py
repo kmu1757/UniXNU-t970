@@ -88,7 +88,7 @@ def environment(pins, stage, overlay, tree, jobs):
         if line.startswith('CONFIG_'):
             key, value = line.removeprefix('CONFIG_').split('=', 1)
             env[key] = {'y': '1', 'n': '0'}.get(value, value.strip('"'))
-    # Placeholder volume UUIDs, the same ones kernel-precheck.yml uses. A bootable image needs the real ones.
+    # The UUIDs of the root image in use: its volumes were given these names, and the 18.7 kernels carry the same ones.
     namespace = uuid.UUID('6f1b6a3e-7c2d-4a91-9e5b-0c4d8f2a1b77')
     for key, role in (('ROOT', 'os'), ('CACHE', 'systemos'), ('DATA', 'data')):
         env[f'XNU_OWNER_{key}_VOLUME_UUID'] = str(uuid.uuid5(namespace, 'pong-' + role))

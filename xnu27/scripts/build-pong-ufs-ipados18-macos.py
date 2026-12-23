@@ -27,6 +27,9 @@ def patch_native_ufs_for_t970(ufs_source: Path):
                 sys.path.insert(0, str(p))
         import patch_native_ufs_t970
     patch_native_ufs_t970.patch_native_ufs(ufs_source)
+    # xnu27: a bad extent table must not turn into reads and writes of other files' blocks
+    import ufs_extents_27
+    ufs_extents_27.refuse_bad_extent_tables(ufs_source)
 
 # IOStorageFamily-323 sources linked into the image when PONG_STORAGE_BINDING=self, plus the
 # registration glue. Everything else in that repository either is DriverKit support

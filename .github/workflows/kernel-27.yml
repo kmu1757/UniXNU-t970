@@ -51,6 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 device/xnu27/check.py --require-stage
+          python3 -B device/xnu27/test_ufs_extents.py
           echo "name=$(cat device/xnu27/STAGE)" >> "$GITHUB_OUTPUT"
       - name: tools
         env:
