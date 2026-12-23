@@ -48,9 +48,7 @@ def audio_sources(src):
     """userland/'s audio sources with the 27 edits. An edited copy hides the original: #include "..." looks beside the file first."""
     src.mkdir(parents=True, exist_ok=True)
     route = (OLD / 'PongAudioRoute.h').read_bytes().decode()
-    route = between(route, 'static void resolveEmbeddedSetter(void) {', '    if(setter){embeddedSetData=setter;', '@@')
-    route = between(route, '@@', '}\n', '#include "PongAudioResolver27.h"\n@@')
-    route = once(route, '@@}\n', '')
+    route = between(route, 'static void resolveEmbeddedSetter(void) {', '\nstatic ', '#include "PongAudioResolver27.h"\n')
     # 27's CMSMVAUtility_MakeConnectedPortRoutable takes the connected flag as a second argument; its own callers pass 1.
     route = once(route, 'static int (*makeConnectedPortRoutable)(UInt32);', 'static bool (*makeConnectedPortRoutable)(UInt32,int);')
     route = once(route, 'makeConnectedPortRoutable(selectedPortID)', 'makeConnectedPortRoutable(selectedPortID,1)')
