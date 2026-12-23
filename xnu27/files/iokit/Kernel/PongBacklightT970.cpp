@@ -61,6 +61,16 @@ brightness_to_dbv(uint32_t value)
 	}
 	return value;
 }
+
+/* 27.3.1 CoreBrightness writes brightness-nits (16.16 fixed-point nits) instead of brightness. */
+static uint32_t
+nits_to_dbv(uint32_t nits_16_16)
+{
+	const uint32_t lo = 5u << 16;
+	const uint32_t hi = 400u << 16;
+	uint32_t n = nits_16_16 < lo ? lo : (nits_16_16 > hi ? hi : nits_16_16);
+	return 10u + (uint32_t)((uint64_t)(n - lo) * 2037u / (hi - lo));
+}
 } // namespace
 
 class T970Backlight : public IOService {
@@ -172,6 +182,15 @@ T970Backlight::setProperties(OSObject *properties)
 	}
 	OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
 	if (!brightness) {
+		OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
+		if (!nits) {
+			return kIOReturnSuccess;
+		}
+		const uint32_t dbv = nits_to_dbv(nits->unsigned32BitValue());
+		/* Do not overwrite published IODisplayParameters.brightness.value: 27 reads it back
+		 * through the quadratic marketing curve on display creation, which would dim on each
+		 * backboardd restart. */
+		(void)pong_backlight_set_dbv(dbv);
 		return kIOReturnSuccess;
 	}
 	const uint32_t dbv = brightness_to_dbv(brightness->unsigned32BitValue());
