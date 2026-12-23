@@ -394,6 +394,71 @@ index 0125a33c5f9d00b56abb21b89e24705e7cd861db..556b007e801c4107912fc5a320659015
  	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
  
  	/*
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 023c06f20a02f0e454e01eb1475e5df395001680..e13e56f1b28427ee2a07e6e794f3497fa5f8d8d1 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -346,10 +346,16 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+ 	thread_group_release(tg);
+ }
+ 
++/*
++ * native_tg_policy=1: the thread group rules of UniXNU (UI groups critical, connectivity daemons in groups of
++ * their own). Off by default, so that scheduling can be compared with the 18.7 kernel, which has neither.
++ */
++TUNABLE(bool, native_tg_policy, "native_tg_policy", false);
++
+ void
+ thread_group_mark_ui_critical(struct thread_group *tg)
+ {
+-	if (tg == NULL || tg == tg_system) {
++	if (!native_tg_policy || tg == NULL || tg == tg_system) {
+ 		return;
+ 	}
+ 	thread_group_flags_update_lock();
+@@ -966,7 +972,7 @@ native_task_release_isolated_thread_group(task_t task)
+ void
+ native_task_isolate_thread_group(task_t task, const char *name)
+ {
+-	if (task == TASK_NULL || name == NULL) {
++	if (!native_tg_policy || task == TASK_NULL || name == NULL) {
+ 		return;
+ 	}
+ 	struct thread_group *existing = native_task_get_isolated_thread_group(task);
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index d91869dae24c34bb49f268e38f312368ee0b98a7..a073f4e7cea22685a8743862454c6868016fba25 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -47,6 +47,8 @@
+ #include <mach/notify.h>
+ #include <os/refcnt.h>
+ 
++extern bool native_tg_policy;   /* thread_group.c */
++
+ /*
+  * With the introduction of auto-join work intervals, it is possible
+  * to change the work interval (and related thread group) of a thread in a
+@@ -1212,6 +1214,10 @@ kern_work_interval_create(thread_t thread,
+ 			}
+ 		}
+ 
++		if (!native_tg_policy) {
++			default_tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++		}
++
+ 		tg = thread_group_create_and_retain(default_tg_flags);
+ 
+ 		thread_group_set_name(tg, name);
+@@ -1445,6 +1451,9 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ 				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS))
+ 				    : THREAD_GROUP_FLAGS_DEFAULT;
+ 			}
++			if (!native_tg_policy) {
++				tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			}
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());
 diff --git a/osfmk/kperf/kperf.h b/osfmk/kperf/kperf.h
 index 05903a433ef451b1b63c931142343b8b628aa7b8..079ef4df2a4f26f5ffd875b793242c865089502f 100644
 --- a/osfmk/kperf/kperf.h

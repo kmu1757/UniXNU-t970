@@ -1,8 +1,53 @@
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..19ae8a617f165b86a592f18649c5906d60f48ba3 100644
+index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c72742e56bdd 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -1398,11 +1398,11 @@ volatile dev_t native_owner_cache_carrier_file_device = NODEV;
+@@ -93,6 +93,7 @@
+ #include <security/mac.h>
+ #include <bsm/audit_kevents.h>
+ 
++#include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <kern/host_statistics.h>
+ 
+@@ -1206,6 +1207,20 @@ SYSCTL_INT(_vm, OID_AUTO, shared_region_version, CTLFLAG_RD | CTLFLAG_LOCKED,
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_persistence, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_persistence, 0, "");
+ 
++/*
++ * pong_sr_trace=1 logs what dyld asks for and which check refuses it, the lines that tell a dyld stop from the
++ * outside. Two lines for every process that starts, so off by default. Independent of pong_sr_quiet.
++ */
++TUNABLE(int, pong_sr_trace, "pong_sr_trace", 0);
++#define PONG_SR_LOG(tag, format, ...) do { \
++	if (__improbable(pong_sr_trace)) { \
++		uint64_t pong_sr_ns = 0; \
++		absolutetime_to_nanoseconds(mach_absolute_time(), &pong_sr_ns); \
++		printf("[PONG_" tag "] +%llums [%d(%s)] " format "\n", pong_sr_ns / NSEC_PER_MSEC, \
++		    proc_getpid(current_proc()), current_proc()->p_comm, ##__VA_ARGS__); \
++	} \
++} while (0)
++
+ /*
+  * shared_region_check_np:
+  *
+@@ -1265,6 +1280,7 @@ shared_region_check_np(
+ 
+ 	/* retrieve the current task's shared region */
+ 	shared_region = vm_shared_region_get(task);
++	PONG_SR_LOG("SR_CHECK", "enter address=0x%llx region=%d", (uint64_t)uap->start_address, shared_region != NULL);
+ 	if (shared_region != NULL) {
+ 		/*
+ 		 * A NULL argument is used by dyld to indicate the task
+@@ -1343,6 +1359,7 @@ shared_region_check_np(
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+ 		proc_getpid(p), p->p_comm,
+ 		(uint64_t)uap->start_address, (uint64_t)start_address, error));
++	PONG_SR_LOG("SR_CHECK", "exit start=0x%llx kr=0x%x error=%d", (uint64_t)start_address, kr, error);
+ 
+ 	return error;
+ }
+@@ -1398,11 +1415,11 @@ volatile dev_t native_owner_cache_carrier_file_device = NODEV;
  static boolean_t
  native_owner_shared_cache_carrier(vnode_t process_root, vnode_t file)
  {
@@ -17,7 +62,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..19ae8a617f165b86a592f18649c5906d
  #endif
  	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
  	vnode_t expected_parent = NULLVP, device_vnode;
-@@ -1443,6 +1443,134 @@ out:
+@@ -1443,6 +1460,134 @@ out:
  }
  #endif
  
@@ -152,7 +197,44 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..19ae8a617f165b86a592f18649c5906d
  /*
   * Setup part of _shared_region_map_and_slide().
   * It had to be broken out of _shared_region_map_and_slide() to
-@@ -1777,10 +1905,16 @@ after_root_check:
+@@ -1478,16 +1623,19 @@ shared_region_map_and_slide_setup(
+ 		proc_getpid(p), p->p_comm));
+ 
+ 	if (files_count > _SR_FILE_MAPPINGS_MAX_FILES) {
++		PONG_SR_LOG("SR_MAP", "setup: %u files, more than %d", files_count, _SR_FILE_MAPPINGS_MAX_FILES);
+ 		error = E2BIG;
+ 		goto done;
+ 	}
+ 	if (files_count == 0) {
++		PONG_SR_LOG("SR_MAP", "setup: no files");
+ 		error = EINVAL;
+ 		goto done;
+ 	}
+ 	*sr_file_mappings = kalloc_type(struct _sr_file_mappings, files_count,
+ 	    Z_WAITOK | Z_ZERO);
+ 	if (*sr_file_mappings == NULL) {
++		PONG_SR_LOG("SR_MAP", "setup: no memory for %u files", files_count);
+ 		error = ENOMEM;
+ 		goto done;
+ 	}
+@@ -1499,6 +1647,7 @@ shared_region_map_and_slide_setup(
+ 		srfmp->mappings = &mappings[mappings_next];
+ 		mappings_next += srfmp->mappings_count;
+ 		if (mappings_next > mappings_count) {
++			PONG_SR_LOG("SR_MAP", "setup: file %u reaches mapping %u of %u", i, mappings_next, mappings_count);
+ 			error = EINVAL;
+ 			goto done;
+ 		}
+@@ -1636,6 +1785,8 @@ shared_region_map_and_slide_setup(
+ 		error = mac_file_check_mmap(vfs_context_ucred(vfs_context_current()),
+ 		    srfmp->fp->fp_glob, VM_PROT_ALL, MAP_FILE | MAP_PRIVATE | MAP_FIXED, 0, &maxprot);
+ 		if (error) {
++			PONG_SR_LOG("SR_MAP", "setup: '%s' mac_file_check_mmap error=%d",
++			    srfmp->vp->v_name ? srfmp->vp->v_name : "noname", error);
+ 			goto done;
+ 		}
+ #endif /* MAC */
+@@ -1777,10 +1928,16 @@ after_root_check:
  		assert(rdir_vp != NULL);
  #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
  		boolean_t owner_carrier = FALSE;
@@ -169,7 +251,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..19ae8a617f165b86a592f18649c5906d
  #endif
  			vnode_t preboot_vp = NULL;
  #if XNU_TARGET_OS_OSX
-@@ -1792,6 +1926,9 @@ after_root_check:
+@@ -1792,6 +1949,9 @@ after_root_check:
  			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount)
  #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
  			    && !owner_carrier
@@ -179,6 +261,89 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..19ae8a617f165b86a592f18649c5906d
  #endif
  			    ) {
  				SHARED_REGION_TRACE_ERROR(
+@@ -1977,12 +2137,14 @@ _shared_region_map_and_slide(
+ 	    files, mappings_count, mappings,
+ 	    &sr_file_mappings, &shared_region, rdir_vp);
+ 	if (error != 0) {
++		PONG_SR_LOG("SR_MAP", "setup refused, error=%d", error);
+ 		vnode_put(rdir_vp);
+ 		return error;
+ 	}
+ 
+ 	/* map the file(s) into that shared region's submap */
+ 	kr = vm_shared_region_map_file(shared_region, files_count, sr_file_mappings);
++	PONG_SR_LOG("SR_MAP", "vm_shared_region_map_file kr=0x%x", kr);
+ 	if (kr != KERN_SUCCESS) {
+ 		SHARED_REGION_TRACE_ERROR(("shared_region: %p [%d(%s)] map(): "
+ 		    "vm_shared_region_map_file() failed kr=0x%x\n",
+@@ -2151,6 +2313,7 @@ shared_region_map_and_slide_2_np_sanitize(
+ 			sizeof(shared_file_mapping_slide_np_ut),
+ 			&mapping_u);
+ 		if (__improbable(kr != KERN_SUCCESS)) {
++			PONG_SR_LOG("SR_MAP", "mapping %zu: copyin kr=0x%x", i, kr);
+ 			return kr;
+ 		}
+ 
+@@ -2169,6 +2332,7 @@ shared_region_map_and_slide_2_np_sanitize(
+ 			&end,
+ 			&size);
+ 		if (__improbable(kr != KERN_SUCCESS)) {
++			PONG_SR_LOG("SR_MAP", "mapping %zu: address 0x%llx size 0x%llx kr=0x%x", i, (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(mapping_u.sms_address_u), (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(mapping_u.sms_size_u), kr);
+ 			return kr;
+ 		}
+ 
+@@ -2183,9 +2347,11 @@ shared_region_map_and_slide_2_np_sanitize(
+ 			&offset_end,
+ 			&offset_size);
+ 		if (__improbable(kr != KERN_SUCCESS)) {
++			PONG_SR_LOG("SR_MAP", "mapping %zu: file offset 0x%llx kr=0x%x", i, (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(mapping_u.sms_file_offset_u), kr);
+ 			return kr;
+ 		}
+ 		if (__improbable(0 != (offset & vm_map_page_mask(map)))) {
++			PONG_SR_LOG("SR_MAP", "mapping %zu: file offset 0x%llx is not page aligned", i, (uint64_t)offset);
+ 			return KERN_INVALID_ARGUMENT;
+ 		}
+ 
+@@ -2209,6 +2375,7 @@ shared_region_map_and_slide_2_np_sanitize(
+ 			&slide_end,
+ 			&slide_size);
+ 		if (__improbable(kr != KERN_SUCCESS)) {
++			PONG_SR_LOG("SR_MAP", "mapping %zu: slide start 0x%llx kr=0x%x", i, (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(mapping_u.sms_slide_start_u), kr);
+ 			return kr;
+ 		}
+ 
+@@ -2221,6 +2388,7 @@ shared_region_map_and_slide_2_np_sanitize(
+ 			&cur,
+ 			&max);
+ 		if (__improbable(kr != KERN_SUCCESS)) {
++			PONG_SR_LOG("SR_MAP", "mapping %zu: protection 0x%x of 0x%x kr=0x%x", i, (unsigned int)VM_SANITIZE_UNSAFE_UNWRAP(mapping_u.sms_init_prot_u), (unsigned int)VM_SANITIZE_UNSAFE_UNWRAP(mapping_u.sms_max_prot_u), kr);
+ 			return kr;
+ 		}
+ 
+@@ -2267,6 +2435,7 @@ shared_region_map_and_slide_2_np(
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+ 		proc_getpid(p), p->p_comm,
+ 		(uint64_t)uap->mappings_u));
++	PONG_SR_LOG("SR_MAP", "enter files=%u mappings=%u", files_count, mappings_count);
+ 
+ 	if (files_count == 0) {
+ 		SHARED_REGION_TRACE_INFO(
+@@ -2387,6 +2556,7 @@ shared_region_map_and_slide_2_np(
+ 	unsigned int f;
+ 	unsigned int m = 0;
+ 	unsigned int i;
++	PONG_SR_LOG("SR_MAP", "slide=0x%x of 0x%x", slide_amount, max_slide);
+ 	for (f = 0; f < files_count; ++f) {
+ 		shared_files[f].sf_slide = slide_amount;
+ 		for (i = 0; i < shared_files[f].sf_mappings_count; ++i, ++m) {
+@@ -2436,6 +2606,7 @@ done:
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+ 		proc_getpid(p), p->p_comm,
+ 		(uint64_t)uap->mappings_u, kr));
++	PONG_SR_LOG("SR_MAP", "exit kr=0x%x", kr);
+ 
+ 	return kr;
+ }
 diff --git a/osfmk/kern/zalloc_internal.h b/osfmk/kern/zalloc_internal.h
 index 3f37b4be9041ed93b2b0c93df7b9087804a83c81..315818678886a5707be36805d770534da5a6dfb5 100644
 --- a/osfmk/kern/zalloc_internal.h

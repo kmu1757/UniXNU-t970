@@ -460,6 +460,27 @@ index 646bd330b36cab3753d17ce50a55aa98bca6dc8a..0abe3f052de881f42de3c3b89bfef532
  	error = vnode_lookup(data, 0, &lowerrootvp, ctx);
  	if (error) {
  		BINDFSERROR("lookup of %s failed error: %d\n", data, error);
+diff --git a/bsd/vfs/doc_tombstone.c b/bsd/vfs/doc_tombstone.c
+index b633642ad9282251bc942a4fc10726ab4dba58c9..47c7dbe7919c6690ac115610093f2a70fecb31ab 100644
+--- a/bsd/vfs/doc_tombstone.c
++++ b/bsd/vfs/doc_tombstone.c
+@@ -173,6 +173,8 @@ doc_tombstone_save(struct vnode *dvp, struct vnode *vp,
+ {
+ 	struct  doc_tombstone *ut;
+ 	ut = doc_tombstone_get();
++	// The 18.7.10 apfs saves without clearing first in two places; the vnode held for the old entry would leak.
++	struct vnode *replaced = ut->t_lastop_item;
+ 
+ 	ut->t_lastop_parent         = dvp;
+ 	ut->t_lastop_parent_vid     = vnode_vid(dvp);
+@@ -186,4 +188,7 @@ doc_tombstone_save(struct vnode *dvp, struct vnode *vp,
+ 	if (ut->t_lastop_item) {
+ 		vnode_hold(ut->t_lastop_item);
+ 	}
++	if (replaced) {
++		vnode_drop(replaced);
++	}
+ }
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 index 88a51c4ae394cc0c2adb1b205fd767c51259ca9e..40be90920a40cb007fbfa9cf03d74ec3b8035a53 100644
 --- a/bsd/vfs/vfs_syscalls.c

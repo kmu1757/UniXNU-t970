@@ -89,6 +89,47 @@ index 7244f57fccbf91ebea70e3156f7ad5d0814b1edb..9ccae50ce9446be18ad67bb0d2c9a42c
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(false);
  #endif
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index cf04544a86c53337cfc3faecd682d495da7c2972..3359602751a7342dc5e883faf751172bbcd8214b 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -175,36 +175,6 @@ dcache_incoherent_io_flush64(
+ 		return;
+ 	}
+ 
+-	if (isphysmem(paddr)) {
+-		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
+-		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
+-			vm_size_t first_chunk = PAGE_SIZE - (paddr & PAGE_MASK);
+-			if (size <= first_chunk) {
+-				return;
+-			}
+-			bool all_noncacheable = true;
+-			pmap_paddr_t scan = paddr + first_chunk;
+-			unsigned int rem = size - (unsigned int)first_chunk;
+-			while (rem > 0) {
+-				if (!isphysmem(scan)) {
+-					all_noncacheable = false;
+-					break;
+-				}
+-				unsigned int w = pmap_cache_attributes((ppnum_t) (scan >> PAGE_SHIFT));
+-				if ((w != VM_WIMG_IO) && (w != VM_WIMG_WCOMB) && (w != VM_WIMG_RT)) {
+-					all_noncacheable = false;
+-					break;
+-				}
+-				unsigned int step = (rem > PAGE_SIZE) ? PAGE_SIZE : rem;
+-				scan += step;
+-				rem -= step;
+-			}
+-			if (all_noncacheable) {
+-				return;
+-			}
+-		}
+-	}
+-
+ 	if ((cache_info()->c_bulksize_op != 0) && (remaining >= (cache_info()->c_bulksize_op))) {
+ 		FlushPoC_Dcache();
+ 		if (cpu_data_ptr->cpu_cache_dispatch != NULL) {
 diff --git a/osfmk/arm/pmap.h b/osfmk/arm/pmap.h
 index 223d5b12bab7fe003aaed5e2f43e7566772984f7..74fb15b770f5f48f5ecd4d864b9ae43498965e57 100644
 --- a/osfmk/arm/pmap.h
@@ -445,6 +486,31 @@ index ad24fbf56dd876f2060347f41c69340a0bd3da29..e5c9e597179a00fcb459eb2726549e64
  		assert(mem != VM_PAGE_NULL);
  		assert(VM_PAGE_WIRED(mem));
  
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index aa9741a9d1c6fc244133fea1607fb86237e5fe97..58ad17ee87847094a449e987dd3825799f3df5b8 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -424,10 +424,6 @@ SetIdlePop(void)
+ 		return FALSE;
+ 	}
+ 
+-	if (cdp->cpu_idle_latency == 0x0ULL) {
+-		return TRUE;
+-	}
+-
+ 	time = cdp->rtcPop - cdp->cpu_idle_latency;
+ 
+ 	delay_time = deadline_to_decrementer(time, current_time);
+@@ -447,9 +443,6 @@ ClearIdlePop(
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
+-	if (wfi && cdp->cpu_idle_pop == 0x0ULL) {
+-		return;
+-	}
+ 	cdp->cpu_idle_pop = 0x0ULL;
+ 
+ 	/*
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index c108fa4a224c87e6ec89e53734ecc0fdc8539932..443b1440774f9e066cb0d0e37ea434d3f253a8a0 100644
 --- a/osfmk/arm64/arm_vm_init.c

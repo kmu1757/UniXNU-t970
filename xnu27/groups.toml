@@ -4,7 +4,7 @@
 
 [expect]
 base = 98
-existing = 94
+existing = 98
 new = 83
 keep_base = 2
 
@@ -50,6 +50,7 @@ task = "T2"
 what = "arm64 start, pmap, traps, consoles"
 existing = [
     "osfmk/arm/arm_init.c",
+    "osfmk/arm/caches.c",
     "osfmk/arm/pmap.h",
     "osfmk/arm/pmap/pmap.c",
     "osfmk/arm/pmap/pmap.h",
@@ -57,6 +58,7 @@ existing = [
     "osfmk/arm/pmap/pmap_data.h",
     "osfmk/arm/pmap/pmap_misc.c",
     "osfmk/arm/pmap/pmap_ppl_interface.c",
+    "osfmk/arm/rtclock.c",
     "osfmk/arm64/arm_vm_init.c",
     "osfmk/arm64/copyio.c",
     "osfmk/arm64/cpu.c",
@@ -106,6 +108,7 @@ existing = [
     "osfmk/kern/sched_clutch.c",
     "osfmk/kern/sched_prim.c",
     "osfmk/kern/startup.c",
+    "osfmk/kern/thread_group.c",
     "osfmk/kern/work_interval.c",
     "osfmk/kperf/kperf.h",
     "osfmk/prng/prng_random.c",
@@ -158,6 +161,7 @@ existing = [
     "bsd/kern/sys_generic.c",
     "bsd/miscfs/bindfs/bind_vfsops.c",
     "bsd/miscfs/bindfs/bindfs.h",
+    "bsd/vfs/doc_tombstone.c",
     "bsd/vfs/vfs_syscalls.c",
 ]
 new = [
