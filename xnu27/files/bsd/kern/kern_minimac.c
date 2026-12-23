@@ -350,6 +350,28 @@ minisandbox_container_path(user_addr_t arg)
  * the last bit stands for everything above). */
 static uint64_t minisandbox_seen[8];
 
+/*
+ * Two requests of 27 (18.7 has neither) for which 0 would be a made-up answer. The iPad kernel of 27.3.1 answers:
+ * 87, is this open file in this storage class: one byte copied out, or ENOENT for a file whose class it does not know,
+ *     which is every file here. libsystem_sandbox reads 0 without the byte as a definite "no".
+ * 89, register app data protection: ENOTSUP, the kernel has no such request.
+ */
+#define SANDBOX_SYSCALL_CHECK_STORAGE_CLASS     87
+#define SANDBOX_SYSCALL_APP_DATA_PROTECTION     89
+
+static int
+minisandbox_answer(int call)
+{
+	switch (call) {
+	case SANDBOX_SYSCALL_CHECK_STORAGE_CLASS:
+		return ENOENT;
+	case SANDBOX_SYSCALL_APP_DATA_PROTECTION:
+		return ENOTSUP;
+	default:
+		return 0;
+	}
+}
+
 static int
 minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
@@ -358,12 +380,13 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	if ((minisandbox_seen[n / 64] & (1ULL << (n % 64))) == 0) {
 		minisandbox_seen[n / 64] |= 1ULL << (n % 64);
 		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
-		    call == SANDBOX_SYSCALL_CONTAINER_PATH ? "answered" : "allowed");
+		    call == SANDBOX_SYSCALL_CONTAINER_PATH ? "answered" :
+			minisandbox_answer(call) ? "refused" : "allowed");
 	}
 	if (call == SANDBOX_SYSCALL_CONTAINER_PATH) {
 		return minisandbox_container_path(arg);
 	}
-	return 0;
+	return minisandbox_answer(call);
 }
 
 /*

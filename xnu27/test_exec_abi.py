@@ -5,9 +5,10 @@
 
 Compiles the real text around stubs: struct _posix_spawnattr and the 27 block of bsd/sys/spawn_internal.h; from
 bsd/kern/kern_exec.c the size selection, the log helpers and how launchd decides which user space this is; the grading
-of bsd/dev/arm/kern_machdep.c; the answer of shared_region_check_np() in bsd/vm/vm_unix.c; the sysctls of
-bsd/kern/kern_minimac.c. copyin() only reads what the caller owns. The expected places of the attributes are the table
-below, written down from the user space of each release and not from the structures under test. No kernel is started.
+of bsd/dev/arm/kern_machdep.c; the answer of shared_region_check_np() in bsd/vm/vm_unix.c; the sysctls
+and the sandbox requests of bsd/kern/kern_minimac.c. copyin() only reads what the caller owns. The expected places
+of the attributes are the table below, written down from the user space of each release and not from the structures under
+test. No kernel is started.
 """
 import argparse
 from pathlib import Path
@@ -39,6 +40,10 @@ typedef void *_posix_spawn_port_actions_t, *_posix_spawn_mac_policy_extensions_t
 #define ENOMEM 12
 #define EFAULT 14
 #define EINVAL 22
+#ifndef ENOTSUP
+#define ENOTSUP 45
+#endif
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define relaxed __ATOMIC_RELAXED
 #define os_atomic_load(p, m) __atomic_load_n(p, m)
 #define os_atomic_or_orig(p, v, m) __atomic_fetch_or(p, v, m)
@@ -149,6 +154,11 @@ static struct sysctl_req ask(int value, size_t oldlen, user_addr_t newptr, int *
 	return req;
 }
 
+#define SANDBOX_SYSCALL_CONTAINER_PATH 4
+static int minisandbox_container_path(user_addr_t arg) { return (int)arg; }
+#define printf(...) (log_lines++, snprintf(line, sizeof(line), __VA_ARGS__))
+@SANDBOX@
+#undef printf
 #define ROUNDS 20000
 static uint64_t raced[ROUNDS]; static int winners; static int line_up[ROUNDS];
 static void *race(void *arg)
@@ -343,6 +353,18 @@ int main(void)
 	CHECK(error == 0 && req.len == 8 && req.taken == 8 && offset == 1800000000000000LL - 50000000, "offset %lld", (long long)offset);
 	CHECK(ask(VALUE_CLOCK_OFFSET, 8, 0, &error).taken == 0 && error == 0, "offset, read only");
 
+	/* sandbox requests: what 18.7 asks for keeps its answer, two of 27 are refused, each is said once */
+	log_lines = 0;
+	for (int round = 0; round < 2; round++) {
+		for (int call = 0; call < 511; call++) {
+			struct proc p = { "test" };
+			int want = call == 4 ? 77 : call == 87 ? ENOENT : call == 89 ? ENOTSUP : 0;
+			CHECK(minisandbox_policy_syscall(&p, call, 77) == want, "sandbox request %d", call);
+			CHECK(round || strstr(line, call == 4 ? "answered" : want ? "refused" : "allowed"), "said of %d: %s", call, line);
+		}
+	}
+	CHECK(log_lines == 511, "%d lines for 511 sandbox requests", log_lines);
+
 	printf("%d checks, %d failed, %zu fields\n", checks, failed, FIELDS);
 	return failed != 0;
 }
@@ -388,7 +410,8 @@ def main():
             .replace('@REGION@', lines(addresses, r'^#define SHARED_REGION_(?:BASE_ARM64|SIZE_ARM64_27)\s.*', 'shared_region.h') + '\n'
                      + between(region, '#define SHARED_REGION_LAYOUT_27', ');\n', 'vm_unix.c'))
             .replace('@ANSWER@', between(region, '\t\t\t/* Give the start address to the caller */', 'sizeof(layout));\n\t\t\t}\n', 'vm_unix.c'))
-            .replace('@SYSCTL@', between(values, 'enum {\n\tVALUE_DEVELOPER_MODE,', '\treturn error;\n}\n', 'kern_minimac.c')))
+            .replace('@SYSCTL@', between(values, 'enum {\n\tVALUE_DEVELOPER_MODE,', '\treturn error;\n}\n', 'kern_minimac.c'))
+            .replace('@SANDBOX@', between(values, 'static uint64_t minisandbox_seen[8];', '\treturn minisandbox_answer(call);\n}\n', 'kern_minimac.c')))
     with tempfile.TemporaryDirectory() as work:
         program, exe = Path(work) / 'exec_abi.c', Path(work) / 'exec_abi'
         program.write_text(text, encoding='utf-8', newline='\n')
