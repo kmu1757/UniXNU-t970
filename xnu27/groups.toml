@@ -4,7 +4,7 @@
 
 [expect]
 base = 98
-existing = 103
+existing = 104
 new = 84
 keep_base = 2
 
@@ -167,6 +167,7 @@ existing = [
     "bsd/kern/sys_generic.c",
     "bsd/miscfs/bindfs/bind_vfsops.c",
     "bsd/miscfs/bindfs/bindfs.h",
+    "bsd/miscfs/devfs/devfs_vfsops.c",
     "bsd/vfs/doc_tombstone.c",
     "bsd/vfs/vfs_syscalls.c",
 ]

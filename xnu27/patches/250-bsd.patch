@@ -460,6 +460,19 @@ index 646bd330b36cab3753d17ce50a55aa98bca6dc8a..0abe3f052de881f42de3c3b89bfef532
  	error = vnode_lookup(data, 0, &lowerrootvp, ctx);
  	if (error) {
  		BINDFSERROR("lookup of %s failed error: %d\n", data, error);
+diff --git a/bsd/miscfs/devfs/devfs_vfsops.c b/bsd/miscfs/devfs/devfs_vfsops.c
+index f14f1957d9b2d439f68cde32fe6368d9ea3b91ea..b76d07278c15d12853aa38439c3ab8c8c5b4fd46 100644
+--- a/bsd/miscfs/devfs/devfs_vfsops.c
++++ b/bsd/miscfs/devfs/devfs_vfsops.c
+@@ -113,7 +113,7 @@ devfs_init(__unused struct vfsconf *vfsp)
+ 		return ENOTSUP;
+ 	}
+ 	devfs_make_node(makedev(0, 0), DEVFS_CHAR,
+-	    UID_ROOT, GID_WHEEL, 0622, "console");
++	    UID_ROOT, GID_WHEEL, 0666, "console");  /* T970: xpcproxy opens it read-write for non-root jobs; 12377 refuses a later chmod */
+ 	devfs_make_node(makedev(2, 0), DEVFS_CHAR,
+ 	    UID_ROOT, GID_WHEEL, 0666, "tty");
+ #if CONFIG_DEV_KMEM
 diff --git a/bsd/vfs/doc_tombstone.c b/bsd/vfs/doc_tombstone.c
 index b633642ad9282251bc942a4fc10726ab4dba58c9..47c7dbe7919c6690ac115610093f2a70fecb31ab 100644
 --- a/bsd/vfs/doc_tombstone.c
