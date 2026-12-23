@@ -26,6 +26,7 @@ class Kernel:
         self.tree, self.data_dev, self.data_writable = dict(tree), data_dev, data_writable
         self.contents, self.calls, self.fds, self.console, self.execed, self.status = {}, [], {}, '', None, None
         uc = self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        uc.ctl_set_tcg_buffer_size(16 << 20)                    # the default reserves 1 GB for each
         at, entry = 32, None
         for _ in range(struct.unpack_from('<I', image, 16)[0]):
             command, size = struct.unpack_from('<2I', image, at)
