@@ -18,12 +18,14 @@ import tempfile
 
 HARNESS = r"""
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#undef __offsetof
 #define __offsetof offsetof
 #define NBINPREFS 4
 typedef uint32_t darwin_sigset_t; typedef int darwin_pid_t; typedef int cpu_type_t, cpu_subtype_t, task_role_t;
@@ -77,6 +79,7 @@ bad:
 #define CPU_SUBTYPE_ARM64_V8 1
 #define CPU_SUBTYPE_ARM64E 2
 #define CPU_SUBTYPE_MASK 0xff000000
+#undef __unused
 #define __unused __attribute__((unused))
 #define __arm64__ 1
 static int cpu_subtype(void) { return CPU_SUBTYPE_ARM64_V8; }
@@ -122,6 +125,7 @@ static int region_answer(int error)
 /* ---- the sysctls */
 #define NSEC_PER_USEC 1000ULL
 #define USEC_PER_SEC 1000000ULL
+#undef USER_ADDR_NULL
 #define USER_ADDR_NULL 0
 struct sysctl_oid;
 struct sysctl_req { size_t oldlen; user_addr_t newptr; uint8_t out[64]; size_t len; int taken; };
@@ -146,12 +150,14 @@ static struct sysctl_req ask(int value, size_t oldlen, user_addr_t newptr, int *
 }
 
 #define ROUNDS 20000
-static uint64_t raced[ROUNDS]; static int winners; static pthread_barrier_t line_up;
+static uint64_t raced[ROUNDS]; static int winners; static int line_up[ROUNDS];
 static void *race(void *arg)
 {
 	(void)arg;
 	for (int i = 0; i < ROUNDS; i++) {
-		pthread_barrier_wait(&line_up);
+		/* all four at once; Darwin has no pthread_barrier */
+		__atomic_fetch_add(&line_up[i], 1, __ATOMIC_ACQ_REL);
+		while (__atomic_load_n(&line_up[i], __ATOMIC_ACQUIRE) != 4) sched_yield();
 		if (exec_first_time(&raced[i], i)) __atomic_fetch_add(&winners, 1, __ATOMIC_RELAXED);
 	}
 	return NULL;
@@ -271,7 +277,6 @@ int main(void)
 
 	/* many processes at once: one line for each value */
 	pthread_t threads[4];
-	pthread_barrier_init(&line_up, NULL, 4);
 	for (unsigned i = 0; i < 4; i++) if (pthread_create(&threads[i], NULL, race, NULL)) abort();
 	for (unsigned i = 0; i < 4; i++) pthread_join(threads[i], NULL);
 	CHECK(winners == ROUNDS, "%d lines for %d values", winners, ROUNDS);
