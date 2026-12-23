@@ -37,6 +37,9 @@ static bool launchservices_process,launchservices_installed;
 static bool installd_process,installd_directory_installed;
 static bool pluginkit_process,pluginkit_directory_attempted;
 static bool own_directory(const char *path);
+static void launchservices_directories(void);
+static void installd_directory(void);
+static void pluginkit_directory(void);
 void pong_boot_snapshot_start(const char *name);
 void pong_audio_volume27_start(void);
 
@@ -619,10 +622,10 @@ static void lsd_abort(int number,siginfo_t *info,void *saved)
     char line[160];uint64_t fp=0;
     if(context && context->uc_mcontext) {
         int n=snprintf(line,sizeof(line),"Pong UI27: fatal signal=%d pc=%llx lr=%llx\n",
-            number,(unsigned long long)context->uc_mcontext->__ss.__pc,
-            (unsigned long long)context->uc_mcontext->__ss.__lr);
+            number,(unsigned long long)arm_thread_state64_get_pc(context->uc_mcontext->__ss),
+            (unsigned long long)arm_thread_state64_get_lr(context->uc_mcontext->__ss));
         if(n>0)(void)write(2,line,(size_t)n<sizeof(line)?(size_t)n:sizeof(line)-1);
-        fp=context->uc_mcontext->__ss.__fp;
+        fp=arm_thread_state64_get_fp(context->uc_mcontext->__ss);
     }
     for(unsigned i=0;i<12 && fp>=0x100000000ULL && !(fp&15);i++) {
         uint64_t frame[2];vm_size_t size=0;
@@ -917,10 +920,10 @@ static void poster_fatal(int number,siginfo_t *info,void *saved)
     char line[176];uint64_t fp=0;
     if(context && context->uc_mcontext) {
         int n=snprintf(line,sizeof(line),"Pong UI27: fatal=%d pc=%llx lr=%llx\n",number,
-            (unsigned long long)context->uc_mcontext->__ss.__pc,
-            (unsigned long long)context->uc_mcontext->__ss.__lr);
+            (unsigned long long)arm_thread_state64_get_pc(context->uc_mcontext->__ss),
+            (unsigned long long)arm_thread_state64_get_lr(context->uc_mcontext->__ss));
         if(n>0 && n<(int)sizeof(line)){(void)write(2,line,(size_t)n);if(poster_log>=0)(void)write(poster_log,line,(size_t)n);}
-        fp=context->uc_mcontext->__ss.__fp;
+        fp=arm_thread_state64_get_fp(context->uc_mcontext->__ss);
     }
     for(unsigned i=0;i<12 && fp>=0x100000000ULL && !(fp&15);i++) {
         uint64_t frame[2];vm_size_t bytes=0;
