@@ -4,8 +4,8 @@
 
 [expect]
 base = 98
-existing = 101
-new = 83
+existing = 103
+new = 84
 keep_base = 2
 
 # Groups each STAGE applies on top of base/. full is tree plus the driver archives (configs/).
@@ -66,9 +66,12 @@ existing = [
     "osfmk/arm64/sleh.c",
     "osfmk/console/serial_console.c",
     "osfmk/console/video_console.c",
+    "osfmk/mach/shared_region.h",
+    "pexpert/arm/pe_identify_machine.c",
     "pexpert/arm/pe_init.c",
 ]
 new = [
+    "osfmk/arm64/pong_emulate27.h",
     "osfmk/arm64/pong_ramoops_console.h",
     "osfmk/arm64/pong_ui_exception.c",
 ]

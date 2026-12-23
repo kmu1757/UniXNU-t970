@@ -3,6 +3,9 @@ those copies import.
 build.py puts them over the overlay last. The originals are shared with the 18.7 build and are not edited.
 A change to an original has to be carried over here by hand; `xnu27` comments mark what differs.
 
+One shared script is edited in the overlay instead of being copied: `build.py` changes one line of `patch_armcpu_t970.py`
+(`idle_tick_in_timebase`), and stops if that line is no longer there.
+
 | copy | of | difference |
 |---|---|---|
 | `build-pong-ufs-ipados18-macos.py` | merged-scripts | two warnings off that the 12377 headers raise under `-Werror`; runs `ufs_extents_27.py` after the shared NativeUfs patch |

@@ -57,6 +57,17 @@ def stage_patches(data, stage, destination):
     return sorted(p.name for p in destination.iterdir())
 
 
+def idle_tick_in_timebase(script):
+    """patch_armcpu_t970.py counts the idle tick (boot-arg armcpu-idle-tick-us) in raw counter ticks and hands it to XNU as
+    absolute time. With timebase-hz the two differ and the tick would come early. Without it the result is the same."""
+    old = "  *newTimeoutTicks = (enter && us != 0) ? us * armcpuFrequency() / 1000000 : 0;\n"
+    new = "  *newTimeoutTicks = 0;\n  if (enter && us != 0) nanoseconds_to_absolutetime(us * 1000, newTimeoutTicks);\n"
+    text = script.read_bytes().decode()
+    if text.count(old) != 1:
+        raise SystemExit(f'refusing: {script.name} no longer has the idle tick line that xnu27 replaces')
+    script.write_bytes(text.replace(old, new).encode())
+
+
 def link(source, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
@@ -127,6 +138,7 @@ def main():
         if script.is_file() and script.name != 'README.md':
             shutil.copy2(script, overlay / 'scripts' / script.name)
             print(f'scripts/{script.name} replaced by the xnu27 copy')
+    idle_tick_in_timebase(overlay / 'scripts/patch_armcpu_t970.py')
     for source in pins['source']:
         fetch(source, tree / 'refer' / source['name'])
         # The driver builders look for their sources here (pong_native_inputs.py, pong_paths.py).

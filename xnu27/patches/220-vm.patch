@@ -1,5 +1,5 @@
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c72742e56bdd 100644
+index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..a27daaff866e0dd8d8c5608ac65c3938405f2f51 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
 @@ -93,6 +93,7 @@
@@ -10,7 +10,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  #include <kern/kalloc.h>
  #include <kern/host_statistics.h>
  
-@@ -1206,6 +1207,20 @@ SYSCTL_INT(_vm, OID_AUTO, shared_region_version, CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -1206,6 +1207,27 @@ SYSCTL_INT(_vm, OID_AUTO, shared_region_version, CTLFLAG_RD | CTLFLAG_LOCKED,
  SYSCTL_INT(_vm, OID_AUTO, shared_region_persistence, CTLFLAG_RW | CTLFLAG_LOCKED,
      &shared_region_persistence, 0, "");
  
@@ -28,10 +28,17 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
 +	} \
 +} while (0)
 +
++/*
++ * Where the region is and how big, as the 27 dyld wants it next to every ENOMEM: base << 17 | size in GiB. It places the
++ * shared cache by this, and reads its own uninitialized stack if nothing was written.
++ */
++#define SHARED_REGION_LAYOUT_27 (SHARED_REGION_BASE_ARM64 << 17 | SHARED_REGION_SIZE_ARM64_27 >> 30)
++_Static_assert(SHARED_REGION_LAYOUT_27 == 0x3000000000008ULL, "base 0x180000000, 8 GiB");
++
  /*
   * shared_region_check_np:
   *
-@@ -1265,6 +1280,7 @@ shared_region_check_np(
+@@ -1265,6 +1287,7 @@ shared_region_check_np(
  
  	/* retrieve the current task's shared region */
  	shared_region = vm_shared_region_get(task);
@@ -39,7 +46,19 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  	if (shared_region != NULL) {
  		/*
  		 * A NULL argument is used by dyld to indicate the task
-@@ -1343,6 +1359,7 @@ shared_region_check_np(
+@@ -1330,6 +1353,11 @@ shared_region_check_np(
+ 						(uint64_t)uap->start_address, (uint64_t)start_address,
+ 						error));
+ 				}
++			} else if (error == ENOMEM && pong_user_is_27() && task_get_64bit_addr(task)) {
++				const uint64_t layout = SHARED_REGION_LAYOUT_27;
++
++				/* the answer stays ENOMEM whatever becomes of this */
++				(void)copyout(&layout, (user_addr_t)uap->start_address, sizeof(layout));
+ 			}
+ 		}
+ 		vm_shared_region_deallocate(shared_region);
+@@ -1343,6 +1371,7 @@ shared_region_check_np(
  		(void *)VM_KERNEL_ADDRPERM(current_thread()),
  		proc_getpid(p), p->p_comm,
  		(uint64_t)uap->start_address, (uint64_t)start_address, error));
@@ -47,7 +66,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  
  	return error;
  }
-@@ -1398,11 +1415,11 @@ volatile dev_t native_owner_cache_carrier_file_device = NODEV;
+@@ -1398,11 +1427,11 @@ volatile dev_t native_owner_cache_carrier_file_device = NODEV;
  static boolean_t
  native_owner_shared_cache_carrier(vnode_t process_root, vnode_t file)
  {
@@ -62,7 +81,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  #endif
  	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
  	vnode_t expected_parent = NULLVP, device_vnode;
-@@ -1443,6 +1460,134 @@ out:
+@@ -1443,6 +1472,134 @@ out:
  }
  #endif
  
@@ -197,7 +216,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  /*
   * Setup part of _shared_region_map_and_slide().
   * It had to be broken out of _shared_region_map_and_slide() to
-@@ -1478,16 +1623,19 @@ shared_region_map_and_slide_setup(
+@@ -1478,16 +1635,19 @@ shared_region_map_and_slide_setup(
  		proc_getpid(p), p->p_comm));
  
  	if (files_count > _SR_FILE_MAPPINGS_MAX_FILES) {
@@ -217,7 +236,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  		error = ENOMEM;
  		goto done;
  	}
-@@ -1499,6 +1647,7 @@ shared_region_map_and_slide_setup(
+@@ -1499,6 +1659,7 @@ shared_region_map_and_slide_setup(
  		srfmp->mappings = &mappings[mappings_next];
  		mappings_next += srfmp->mappings_count;
  		if (mappings_next > mappings_count) {
@@ -225,7 +244,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  			error = EINVAL;
  			goto done;
  		}
-@@ -1636,6 +1785,8 @@ shared_region_map_and_slide_setup(
+@@ -1636,6 +1797,8 @@ shared_region_map_and_slide_setup(
  		error = mac_file_check_mmap(vfs_context_ucred(vfs_context_current()),
  		    srfmp->fp->fp_glob, VM_PROT_ALL, MAP_FILE | MAP_PRIVATE | MAP_FIXED, 0, &maxprot);
  		if (error) {
@@ -234,7 +253,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  			goto done;
  		}
  #endif /* MAC */
-@@ -1777,10 +1928,16 @@ after_root_check:
+@@ -1777,10 +1940,16 @@ after_root_check:
  		assert(rdir_vp != NULL);
  #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
  		boolean_t owner_carrier = FALSE;
@@ -251,7 +270,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  #endif
  			vnode_t preboot_vp = NULL;
  #if XNU_TARGET_OS_OSX
-@@ -1792,6 +1949,9 @@ after_root_check:
+@@ -1792,6 +1961,9 @@ after_root_check:
  			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount)
  #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
  			    && !owner_carrier
@@ -261,7 +280,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  #endif
  			    ) {
  				SHARED_REGION_TRACE_ERROR(
-@@ -1977,12 +2137,14 @@ _shared_region_map_and_slide(
+@@ -1977,12 +2149,14 @@ _shared_region_map_and_slide(
  	    files, mappings_count, mappings,
  	    &sr_file_mappings, &shared_region, rdir_vp);
  	if (error != 0) {
@@ -276,7 +295,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  	if (kr != KERN_SUCCESS) {
  		SHARED_REGION_TRACE_ERROR(("shared_region: %p [%d(%s)] map(): "
  		    "vm_shared_region_map_file() failed kr=0x%x\n",
-@@ -2151,6 +2313,7 @@ shared_region_map_and_slide_2_np_sanitize(
+@@ -2151,6 +2325,7 @@ shared_region_map_and_slide_2_np_sanitize(
  			sizeof(shared_file_mapping_slide_np_ut),
  			&mapping_u);
  		if (__improbable(kr != KERN_SUCCESS)) {
@@ -284,7 +303,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  			return kr;
  		}
  
-@@ -2169,6 +2332,7 @@ shared_region_map_and_slide_2_np_sanitize(
+@@ -2169,6 +2344,7 @@ shared_region_map_and_slide_2_np_sanitize(
  			&end,
  			&size);
  		if (__improbable(kr != KERN_SUCCESS)) {
@@ -292,7 +311,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  			return kr;
  		}
  
-@@ -2183,9 +2347,11 @@ shared_region_map_and_slide_2_np_sanitize(
+@@ -2183,9 +2359,11 @@ shared_region_map_and_slide_2_np_sanitize(
  			&offset_end,
  			&offset_size);
  		if (__improbable(kr != KERN_SUCCESS)) {
@@ -304,7 +323,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  			return KERN_INVALID_ARGUMENT;
  		}
  
-@@ -2209,6 +2375,7 @@ shared_region_map_and_slide_2_np_sanitize(
+@@ -2209,6 +2387,7 @@ shared_region_map_and_slide_2_np_sanitize(
  			&slide_end,
  			&slide_size);
  		if (__improbable(kr != KERN_SUCCESS)) {
@@ -312,7 +331,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  			return kr;
  		}
  
-@@ -2221,6 +2388,7 @@ shared_region_map_and_slide_2_np_sanitize(
+@@ -2221,6 +2400,7 @@ shared_region_map_and_slide_2_np_sanitize(
  			&cur,
  			&max);
  		if (__improbable(kr != KERN_SUCCESS)) {
@@ -320,7 +339,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  			return kr;
  		}
  
-@@ -2267,6 +2435,7 @@ shared_region_map_and_slide_2_np(
+@@ -2267,6 +2447,7 @@ shared_region_map_and_slide_2_np(
  		(void *)VM_KERNEL_ADDRPERM(current_thread()),
  		proc_getpid(p), p->p_comm,
  		(uint64_t)uap->mappings_u));
@@ -328,7 +347,16 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  
  	if (files_count == 0) {
  		SHARED_REGION_TRACE_INFO(
-@@ -2387,6 +2556,7 @@ shared_region_map_and_slide_2_np(
+@@ -2361,7 +2542,7 @@ shared_region_map_and_slide_2_np(
+ 				highest = end;
+ 			}
+ 		}
+-		const mach_vm_address_t limit = SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64;
++		const mach_vm_address_t limit = SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64_BOOT;
+ 		if (highest > SHARED_REGION_BASE_ARM64 && highest <= limit && limit - highest < max_slide) {
+ 			max_slide = (uint32_t)(limit - highest);
+ 		}
+@@ -2387,6 +2568,7 @@ shared_region_map_and_slide_2_np(
  	unsigned int f;
  	unsigned int m = 0;
  	unsigned int i;
@@ -336,7 +364,7 @@ index 930dac3f66b6d79d3f17e2aec2a8e3ef8619058a..2bc9ce150a85da7008e02660d694c727
  	for (f = 0; f < files_count; ++f) {
  		shared_files[f].sf_slide = slide_amount;
  		for (i = 0; i < shared_files[f].sf_mappings_count; ++i, ++m) {
-@@ -2436,6 +2606,7 @@ done:
+@@ -2436,6 +2618,7 @@ done:
  		(void *)VM_KERNEL_ADDRPERM(current_thread()),
  		proc_getpid(p), p->p_comm,
  		(uint64_t)uap->mappings_u, kr));
@@ -486,7 +514,7 @@ index 8bebebb4043c105c98741ea8f5f91092abaa8f08..c715673dbad98f6c602e636ad2ca698b
  	index = pnum - pmap_first_pnum;
  	node  = vm_pages_radix_load_root(&level);
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
-index 451f335769ab8746f96e27d560c20d97a120264f..3dfe7951b01ba22ccd2efcc16cc44905f733905a 100644
+index 451f335769ab8746f96e27d560c20d97a120264f..95c716eaf57ca804719fd1e33faa36dee0308134 100644
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
 @@ -94,7 +94,8 @@
@@ -499,6 +527,18 @@ index 451f335769ab8746f96e27d560c20d97a120264f..3dfe7951b01ba22ccd2efcc16cc44905
  
  /* should local (non-chroot) shared regions persist when no task uses them ? */
  int shared_region_persistence = 0;      /* no by default */
+@@ -703,9 +704,9 @@ vm_shared_region_create(
+ #if defined(__arm64__)
+ 		case CPU_TYPE_ARM64:
+ 			base_address = SHARED_REGION_BASE_ARM64;
+-			size = SHARED_REGION_SIZE_ARM64;
++			size = SHARED_REGION_SIZE_ARM64_BOOT;
+ 			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
+-			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
++			pmap_nesting_size = size;
+ 			break;
+ #else
+ 		case CPU_TYPE_I386:
 @@ -1088,6 +1089,16 @@ vm_shared_region_start_address(
  		*start_address = sr_base_address + sr_first_mapping;
  	}

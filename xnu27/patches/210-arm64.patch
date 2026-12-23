@@ -813,10 +813,38 @@ index 53f9ce51946f62cc84ae5b25f325978041a6df96..df1f3f56cf869b9129b4bac29e7cab5e
  #endif
  
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 4ad30633c0d7904896b397fa62a67c4f5cf70ec2..f7b849c68156ad5590ab813e1e59c9feb5fe73ae 100644
+index 4ad30633c0d7904896b397fa62a67c4f5cf70ec2..189bb2c11edea461268e67bf3c03f87c19be0bcf 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1250,6 +1250,10 @@ ml_parse_cpu_topology(void)
+@@ -496,9 +496,27 @@ user_cont_hwclock_allowed(void)
+  *
+  */
+ 
++/*
++ * The timebase is the architected counter times num/den: 1/1, or 5/4 when pe_identify_machine.c is told to show a 24 MHz
++ * timebase (timebase-hz) over a 19.2 MHz counter. Counter reads are scaled here, decrementer values are converted back to
++ * counter ticks, and EL0 is sent to the mach_absolute_time trap.
++ * Clock scaling after UniXNU / macOS-DroidVM 0042: Copyright (c) 2026, UniXNU contributors. SPDX: BSD-2-Clause-Patent
++ */
++SECURITY_READ_ONLY_LATE(uint32_t) ml_timebase_scale_num = 1;
++SECURITY_READ_ONLY_LATE(uint32_t) ml_timebase_scale_den = 1;
++
++static inline bool
++timebase_scaled(void)
++{
++	return ml_timebase_scale_num != ml_timebase_scale_den;
++}
++
+ uint8_t
+ user_timebase_type(void)
+ {
++	if (timebase_scaled()) {
++		return USER_TIMEBASE_NONE;
++	}
+ #if HAS_ACNTVCT
+ 	return USER_TIMEBASE_NOSPEC_APPLE;
+ #elif HAS_APPLE_GENERIC_TIMER
+@@ -1250,6 +1268,10 @@ ml_parse_cpu_topology(void)
  		 */
  #if HAS_CLUSTER
  		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
@@ -827,7 +855,7 @@ index 4ad30633c0d7904896b397fa62a67c4f5cf70ec2..f7b849c68156ad5590ab813e1e59c9fe
  #else
  		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
  #endif
-@@ -1766,12 +1770,38 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1766,12 +1788,38 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  	 * It needs to be booted here for the boot processor to finish the
  	 * subsequent registerInterrupt operations and unblock the other cores.
  	 */
@@ -866,7 +894,86 @@ index 4ad30633c0d7904896b397fa62a67c4f5cf70ec2..f7b849c68156ad5590ab813e1e59c9fe
  void
  ml_init_arm_debug_interface(
  	void * in_cpu_datap,
-@@ -2708,8 +2738,10 @@ _enable_virtual_timer(void)
+@@ -2465,6 +2513,14 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+ #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
+ #endif
+ 
++static inline uint64_t
++timebase_from_counter(uint64_t counter)
++{
++	const uint64_t num = ml_timebase_scale_num, den = ml_timebase_scale_den;
++
++	return __probable(num == den) ? counter : counter / den * num + counter % den * num / den;
++}
++
+ /*
+  * Assumes fiq, irq disabled.
+  */
+@@ -2472,14 +2528,21 @@ void
+ ml_set_decrementer(uint32_t dec_value)
+ {
+ 	cpu_data_t      *cdp = getCpuDatap();
++	uint64_t        ticks = dec_value;
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
+ 
++	if (timebase_scaled()) {
++		/* Rounded up: the timer fires at the deadline or just after it, never before. TVAL is signed. */
++		ticks = (ticks * ml_timebase_scale_den + ml_timebase_scale_num - 1) / ml_timebase_scale_num;
++		ticks = MIN(ticks, INT32_MAX);
++	}
++
+ 	if (cdp->cpu_set_decrementer_func) {
+-		cdp->cpu_set_decrementer_func(dec_value);
++		cdp->cpu_set_decrementer_func((uint32_t)ticks);
+ 	} else {
+-		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, (uint64_t)dec_value);
++		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, ticks);
+ 	}
+ }
+ 
+@@ -2490,7 +2553,7 @@ ml_set_decrementer(uint32_t dec_value)
+ static inline uint64_t
+ speculative_timebase(void)
+ {
+-	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++	return timebase_from_counter(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
+ }
+ 
+ /**
+@@ -2502,7 +2565,7 @@ static inline uint64_t
+ nonspeculative_timebase(void)
+ {
+ #if   __ARM_ARCH_8_6__
+-	return __builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0);
++	return timebase_from_counter(__builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0));
+ #else
+ 	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
+ 	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
+@@ -2619,6 +2682,11 @@ ml_get_decrementer(void)
+ 		assert(wide_val == (uint64_t)dec);
+ 	}
+ 
++	/* Back to timebase ticks; a timer already past (negative TVAL) stays as read. */
++	if (timebase_scaled() && (int32_t)dec > 0) {
++		dec = (uint32_t)MIN(timebase_from_counter(dec), INT32_MAX);
++	}
++
+ 	return dec;
+ }
+ 
+@@ -2685,7 +2753,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 	 * If the SOC supports it (and it isn't broken), enable
+ 	 * EL0 access to the timebase registers.
+ 	 */
+-	if (user_timebase_type() != USER_TIMEBASE_NONE) {
++	if (user_timebase_type() != USER_TIMEBASE_NONE || timebase_scaled()) {
++		/* Scaled: code that reads CNTVCT_EL0 itself sees the unscaled counter, as CNTFRQ_EL0 says, and does not fault. */
+ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+ 	}
+ 
+@@ -2708,8 +2777,10 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -877,11 +984,29 @@ index 4ad30633c0d7904896b397fa62a67c4f5cf70ec2..f7b849c68156ad5590ab813e1e59c9fe
  #if HAS_APPLE_GENERIC_TIMER
  	__builtin_arm_wsr64("S3_1_C15_C13_4", CNTP_CTL_EL0_IMASKED);
  #endif
+@@ -2761,7 +2832,8 @@ wfe_timeout_configure(void)
+ 	} else {
+ 		events_per_sec = USEC_PER_SEC;
+ 	}
+-	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
++	/* EVENTI names a bit of the counter, not of the scaled timebase. */
++	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz * ml_timebase_scale_den / ml_timebase_scale_num;
+ 	ticks_per_event = ticks_per_sec / events_per_sec;
+ 
+ 	/* Bit index of next power of two greater than ticks_per_event */
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aebb864ce1f 100644
+index d6fff49e4252132f44309e7cbf95a23d4da681b2..147ed84f9bea7a2128c632f0a55f2ddfe6de60b4 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -56,7 +56,9 @@
+@@ -38,6 +38,7 @@
+ #include <arm64/machine_machdep.h>
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
++#include <arm64/pong_emulate27.h>
+ 
+ #include <kern/debug.h>
+ #include <kern/exc_guard.h>
+@@ -56,7 +57,9 @@
  #include <machine/machine_cpc.h>
  
  #include <pexpert/arm/protos.h>
@@ -891,7 +1016,7 @@ index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aeb
  #include <pexpert/arm64/apple_arm64_regs.h>
  #include <pexpert/arm64/board_config.h>
  
-@@ -67,6 +69,11 @@
+@@ -67,6 +70,11 @@
  #include <vm/vm_map_xnu.h>
  
  #include <sys/errno.h>
@@ -903,7 +1028,17 @@ index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aeb
  #include <sys/kdebug.h>
  #include <sys/code_signing.h>
  #include <sys/reason.h>
-@@ -307,6 +314,9 @@ __options_closed_decl(self_restrict_mode_t, unsigned int, {
+@@ -170,6 +178,9 @@ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, b
+ 
+ static void handle_uncategorized(arm_saved_state_t *);
+ 
++/* kern_exec.c: true once the first arm64e process has named this boot an iPadOS 27 one */
++extern bool pong_user_is_27(void);
++
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+ static void handle_user_breakpoint(arm_saved_state_t *, uint64_t) __dead2;
+@@ -307,6 +318,9 @@ __options_closed_decl(self_restrict_mode_t, unsigned int, {
  
  
  TUNABLE(bool, fp_exceptions_enabled, "-fp_exceptions", false);
@@ -913,7 +1048,7 @@ index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aeb
  
  extern const vm_map_address_t physmap_base;
  extern const vm_map_address_t physmap_end;
-@@ -804,6 +814,19 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +818,19 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  	}
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
@@ -933,7 +1068,7 @@ index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aeb
  
  #if CONFIG_SPTM
  	// Lockdown should only be initiated for kernel exceptions
-@@ -932,6 +955,17 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -932,6 +959,17 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  	if (SPSR_INTERRUPTS_ENABLED(get_saved_state_cpsr(state))) {
  		ml_set_interrupts_enabled(TRUE);
  	}
@@ -951,7 +1086,7 @@ index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aeb
  
  	if (is_user) {
  		thread->machine.el0_synchronous_trap = true;
-@@ -944,10 +978,20 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -944,10 +982,20 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  		}
  
  		handle_svc(state);
@@ -972,7 +1107,7 @@ index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aeb
  		break;
  
  	case ESR_EC_MSR_TRAP:
-@@ -980,6 +1024,11 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -980,6 +1028,11 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  
  	case ESR_EC_IABORT_EL0:
  		handle_abort(state, esr, far, inspect_instruction_abort, handle_user_abort, expected_fault_handler);
@@ -984,6 +1119,128 @@ index d6fff49e4252132f44309e7cbf95a23d4da681b2..1f4c4e91ad338044623b18d507d70aeb
  		break;
  
  	case ESR_EC_IABORT_EL1:
+@@ -1178,6 +1231,109 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 	}
+ }
+ 
++static int
++pong_emulate27_load64(uint64_t address, uint64_t *value)
++{
++	/* the LDR would ignore the top byte, copyin refuses it */
++	return copyin((user_addr_t)VM_USER_STRIP_TBI(address), (char *)value, sizeof(*value));
++}
++
++/* r is 0 to 30: X29 and X30 are not in the saved state's x[]. 31 means nothing here, the caller tells XZR from SP. */
++static void
++pong_emulate27_set_reg(arm_saved_state_t *state, unsigned r, uint64_t value)
++{
++	if (r < 29) {
++		set_user_saved_state_reg(state, r, (register_t)value);
++	} else if (r == 29) {
++		set_saved_state_fp(state, (register_t)value);
++	} else if (r == 30) {
++		set_user_saved_state_lr(state, (register_t)value);
++	}
++}
++
++/*
++ * PAC, FJCVTZS and FCMA instructions of 64-bit EL0 threads, which this core does not have (pong_emulate27.h). Returns false
++ * with nothing changed if instr is none of them: the caller raises the usual EXC_BAD_INSTRUCTION. Like that path, it is only
++ * reached with interrupts enabled; the kernel's own FP registers are saved with every kernel frame, so FP code is safe here.
++ */
++static bool
++pong_emulate27(arm_saved_state_t *state, uint32_t instr)
++{
++	enum { LOG_PAC = 1, LOG_FJCVTZS = 2, LOG_FCMA = 4 };
++	static uint32_t logged;
++	const uint64_t pc = (uint64_t)get_saved_state_pc(state);
++	thread_t thread = current_thread();
++	arm_neon_saved_state_t *neon = thread->machine.uNeon;
++	uint32_t kind;
++
++	if (neon != NULL && is_neon_saved_state64(neon) && pong_is_fjcvtzs(instr)) {
++		arm_neon_saved_state64_t *ns = neon_state64(neon);
++		uint32_t result;
++		const bool z = pong_fjcvtzs((uint64_t)ns->v.q[instr >> 5 & 31], ns->fpcr, &result, &ns->fpsr);
++
++		pong_emulate27_set_reg(state, instr & 31, result);
++		set_user_saved_state_cpsr(state, (get_saved_state_cpsr(state) &
++		    ~(uint32_t)(PSR64_N | PSR64_Z | PSR64_C | PSR64_V)) | (z ? PSR64_Z : 0));
++		add_user_saved_state_pc(state, 4);
++		kind = LOG_FJCVTZS;
++	} else if (neon != NULL && is_neon_saved_state64(neon) &&
++	    pong_fcma_emulate(instr, (pong_vreg_t *)(void *)neon_state64(neon)->v.q, neon_state64(neon)->fpcr, &neon_state64(neon)->fpsr)) {
++		add_user_saved_state_pc(state, 4);
++		kind = LOG_FCMA;
++	} else {
++		struct pong_gpr gpr;
++		uint64_t fault = 0;
++
++		for (unsigned r = 0; r < 29; r++) {
++			gpr.x[r] = (uint64_t)get_saved_state_reg(state, r);
++		}
++		gpr.x[29] = (uint64_t)get_saved_state_fp(state);
++		gpr.x[30] = (uint64_t)get_saved_state_lr(state);
++		gpr.sp = (uint64_t)get_saved_state_sp(state);
++		gpr.pc = pc;
++
++		thread->machine.recover_esr = 0;
++		thread->machine.recover_far = 0;
++		switch (pong_pac_emulate(instr, &gpr, pong_emulate27_load64, &fault)) {
++		case PONG_PAC_NONE:
++			return false;
++		case PONG_PAC_FAULT: {
++			/* the EXC_BAD_ACCESS that the plain LDR would have raised */
++			mach_exception_data_type_t codes[2] = {KERN_INVALID_ADDRESS, (mach_exception_data_type_t)fault};
++
++			if (thread->machine.recover_esr != 0) {
++				set_saved_state_esr(state, (thread->machine.recover_esr & ~ESR_EC_MASK) |
++				    ((uint64_t)ESR_EC_DABORT_EL0 << ESR_EC_SHIFT));
++				set_saved_state_far(state, fault);
++			}
++			exception_triage(EXC_BAD_ACCESS, codes, 2);
++			__builtin_unreachable();
++		}
++		case PONG_PAC_DONE:
++			break;
++		}
++
++		for (uint32_t left = gpr.written; left != 0; left &= left - 1) {
++			const unsigned r = (unsigned)__builtin_ctz(left);
++
++			if (r == 31) {
++				set_saved_state_sp(state, (register_t)gpr.sp);
++			} else {
++				pong_emulate27_set_reg(state, r, gpr.x[r]);
++			}
++		}
++		set_user_saved_state_pc(state, (register_t)gpr.pc);
++		kind = LOG_PAC;
++	}
++
++	if (__improbable((os_atomic_load(&logged, relaxed) & kind) == 0) &&
++	    (os_atomic_or_orig(&logged, kind, relaxed) & kind) == 0) {
++		printf("pong_emulate27: first %s: 0x%08x at pc 0x%llx in pid %d\n", kind == LOG_PAC ? "PAC" :
++		    kind == LOG_FCMA ? "FCMA" : "FJCVTZS", instr, pc, task_pid(current_task()));
++	}
++	return true;
++}
++
+ /*
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+@@ -1255,6 +1411,11 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		}
+ 	}
+ 
++	/* Only an iPadOS 27 boot: 18.7 keeps getting EXC_BAD_INSTRUCTION for all of these. */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && pong_user_is_27() && pong_emulate27(state, instr)) {
++		return;
++	}
++
+ 	/*
+ 	 * Check for GDB breakpoint via illegal opcode.
+ 	 */
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 3a49734ccfe213f7fbd90e9797e95ff66d0044b4..a3133e7c4378427850ce5e7eb616e44a901ae834 100644
 --- a/osfmk/console/serial_console.c
@@ -1028,6 +1285,103 @@ index 15b59643ff6b28fea964c37a494e1a6db7b5fe3f..efd23f9c4049488e4b6591c31f525ff2
  				/*
  				 * Framebuffers would normally use VM_WIMG_RT, which
  				 * io_map doesn't support.  However this buffer is set up
+diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
+index f7c55b3b3105f715da241f4468d47e60eda96fe6..8324938d374ff753182481dc5a02a0ad5605e523 100644
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -89,6 +89,22 @@
+ #endif
+ #define SHARED_REGION_BASE_ARM64                0x180000000ULL
+ #define SHARED_REGION_SIZE_ARM64                0x180000000ULL
++#ifdef XNU_KERNEL_PRIVATE
++/*
++ * The size depends on the user space of this boot. SHARED_REGION_SIZE_ARM64 stays 6 GiB, for iPadOS 18.7 and for the address
++ * space limits in pmap.c: 18.7's libmalloc maps its nano zone at the fixed address where that region ends, 0x300000000.
++ * The 27.3.1 cache with its 512 MiB maximum slide needs 0x1b1340000. 27 gets 8 GiB, the size that shared_region_check_np
++ * reports to its dyld; page tables exist only for the mapped part of the cache, so 8 costs no more than 7 would.
++ */
++#include <stdbool.h>
++#define SHARED_REGION_SIZE_ARM64_27             0x200000000ULL
++#define SHARED_REGION_SIZE_ARM64_BOOT           (pong_user_is_27() ? SHARED_REGION_SIZE_ARM64_27 : SHARED_REGION_SIZE_ARM64)
++#ifdef __cplusplus
++extern "C" bool pong_user_is_27(void);
++#else
++extern bool pong_user_is_27(void);
++#endif
++#endif /* XNU_KERNEL_PRIVATE */
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN_ARM64         ?
+@@ -124,7 +140,11 @@
+ #define SHARED_REGION_NESTING_MAX               SHARED_REGION_NESTING_MAX_ARM64_32
+ #elif defined(__arm64__) && defined(__LP64__)
+ #define SHARED_REGION_BASE                      SHARED_REGION_BASE_ARM64
++#ifdef XNU_KERNEL_PRIVATE
++#define SHARED_REGION_SIZE                      SHARED_REGION_SIZE_ARM64_BOOT
++#else
+ #define SHARED_REGION_SIZE                      SHARED_REGION_SIZE_ARM64
++#endif
+ #define SHARED_REGION_NESTING_BASE              SHARED_REGION_NESTING_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE              SHARED_REGION_NESTING_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN               SHARED_REGION_NESTING_MIN_ARM64
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 937ce42df60f44eccb8885281d8e8ee621b2910f..394e45416d1ae19b8e8938370ad925755937cc3f 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -26,6 +26,45 @@ static vm_offset_t gPESoCBasePhys;
+ static uint32_t pe_arm_init_timer(void *args);
+ 
+ 
++/* The timebase over the counter, osfmk/arm64/machine_routines.c */
++extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
++
++/*
++ * iPadOS 27 user space has ns-to-tick conversions with 24 MHz built in (3 / 125), while a Snapdragon counter runs at 19.2 MHz.
++ * The boot-arg timebase-hz, or a 4 byte timebase-hz next to the cpu node's timebase-frequency, names the rate that the kernel
++ * shows instead. Without either nothing changes; a rate that is not a small ratio of the counter's is ignored.
++ * After UniXNU / macOS-DroidVM 0042: Copyright (c) 2026, UniXNU contributors. SPDX: BSD-2-Clause-Patent
++ */
++static void
++pe_scale_timebase(DTEntry cpu)
++{
++	const uint64_t counter = gPEClockFrequencyInfo.timebase_frequency_hz;
++	uint32_t target = 0;
++	void const *value;
++	unsigned int size;
++
++	if (!PE_parse_boot_argn("timebase-hz", &target, sizeof(target)) &&
++	    SecureDTGetProperty(cpu, "timebase-hz", &value, &size) == kSuccess && size == sizeof(target)) {
++		target = *(uint32_t const *)value;
++	}
++	if (target == 0 || counter == 0 || target == counter) {
++		return;
++	}
++
++	uint64_t gcd = target, rest = counter;
++	while (rest != 0) {
++		const uint64_t next = gcd % rest;
++		gcd = rest;
++		rest = next;
++	}
++	if (target / gcd > UINT16_MAX || counter / gcd > UINT16_MAX) {
++		return;
++	}
++	ml_timebase_scale_num = (uint32_t)(target / gcd);
++	ml_timebase_scale_den = (uint32_t)(counter / gcd);
++	gPEClockFrequencyInfo.timebase_frequency_hz = target;
++}
++
+ /*
+  * pe_identify_machine:
+  *
+@@ -79,6 +118,7 @@ pe_identify_machine(boot_args * bootArgs)
+ 				gPEClockFrequencyInfo.timebase_frequency_hz = *(uint32_t const *)value;
+ 			}
+ 		}
++		pe_scale_timebase(cpu);
+ 		gPEClockFrequencyInfo.dec_clock_rate_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+ 
+ 		/* Find the bus frequency next. */
 diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
 index 0d17e0519acaaa984f3b97e02c5125a11f576c17..b1477cc263545ae35cfecdff65176432747d4577 100644
 --- a/pexpert/arm/pe_init.c
