@@ -41,6 +41,9 @@ EDITS = (  # file, times, old, new
 ''', SIGNATURE),
     (FRONTEND, 1, '@interface NBLibrary : NBObject\n@property(nonatomic) NmbLibrary *handle;\n',
      '@interface NBLibrary : NBObject\n@property(nonatomic) NmbLibrary *handle;\n@property(nonatomic,copy) NSArray<NSString *> *externNames;\n'),
+    # externNames reads the mapped bytes after the last use ARC sees
+    (FRONTEND, 1, 'dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);',
+     'NS_VALID_UNTIL_END_OF_SCOPE dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);'),
     (FRONTEND, 1, 'nmb_library_new(gDevice,bytes,size,false);(void)mapped;gTimeLibrary.add(libraryBegan);\n'
      ' if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);\n NBLibrary *library=[NBLibrary new];library.handle=handle;',
      'nmb_library_new(gDevice,bytes,size,false);gTimeLibrary.add(libraryBegan);\n'

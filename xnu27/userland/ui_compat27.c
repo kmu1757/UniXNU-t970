@@ -255,7 +255,7 @@ static void initialize_persona_manifest(void)
        st.st_uid!=0 || (st.st_mode&0077))return;
     Class cls=objc_lookUpClass("UMDPersonaManifest");
     SEL make=sel_registerName("manifest"),encode=sel_registerName("dataValue");
-    want(P_MANIFEST);
+    if(!cls)refused(P_MANIFEST,"class not in this program");   /* at once: --init ends before report_skipped */
     if(!hookable(P_MANIFEST,cls,"manifest",true,"@",0,""))return;
     id manifest=((id(*)(id,SEL))objc_msgSend)((id)cls,make);
     if(!manifest || !hookable(P_MANIFEST,object_getClass(manifest),"dataValue",false,"@",0,""))return;
@@ -297,7 +297,7 @@ static void initialize_persona_manifest(void)
                 fprintf(stderr,"Pong UI27: persona registry published; directory sync errno=%d\n",errno);
             (void)close(directory);
         }
-        fprintf(stderr,"Pong UI27: 22H374 serialized initial persona registry (%ld bytes)\n",(long)length);
+        fprintf(stderr,"Pong UI27: serialized the initial persona registry (%ld bytes)\n",(long)length);
     }
 }
 
