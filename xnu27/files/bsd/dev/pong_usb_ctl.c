@@ -19,6 +19,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <libkern/crc.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
@@ -1478,6 +1479,42 @@ cmd_handle_screenshot(void)
 	}
 }
 
+/*
+ * `fbraw <step> <line>`: the picture the panel is shown, every <step>-th pixel and line, from output line <line>, as raw
+ * BGRA. One line "fbraw: <width> <height> <line> <n> <crc32>" and then n bytes (at most 512 KiB, whole lines), so the
+ * PC asks for the next piece itself: `screenshot` sends 19 MB in one go and holds this thread for all of it.
+ */
+static void
+cmd_handle_fbraw(const char *args)
+{
+	static uint32_t *buf;
+	const unsigned cap = 512u * 1024u;
+	const char *p = args;
+	unsigned step = parse_uint(&p), line = parse_uint(&p), width, height, n = 0;
+	char header[80];
+
+	if (!vinfo.v_baseaddr || vinfo.v_depth != 32 || step < 1 || step > 16) {
+		send_str("fbraw: error\n");
+		return;
+	}
+	if (!buf && !(buf = kalloc_data(cap, Z_WAITOK))) {
+		send_str("fbraw: no memory\n");
+		return;
+	}
+	width = (unsigned)vinfo.v_width / step;
+	height = (unsigned)vinfo.v_height / step;
+	for (unsigned y = line; y < height && (n + width) * 4 <= cap; y++) {
+		const volatile uint32_t *row = (const volatile uint32_t *)(vinfo.v_baseaddr + (unsigned long)y * step * vinfo.v_rowbytes);
+
+		for (unsigned x = 0; x < width; x++) {
+			buf[n++] = row[x * step];
+		}
+	}
+	snprintf(header, sizeof(header), "fbraw: %u %u %u %u %08x\n", width, height, line, n * 4, crc32(0, buf, n * 4));
+	send_str(header);
+	send_response(buf, n * 4);
+}
+
 static void
 cmd_handle_tap(const char *args)
 {
@@ -2540,6 +2577,8 @@ dispatch_command(const char *cmd)
 		send_str(pon_reply[0] ? pon_reply : "ponstat: no reply\n");
 	} else if (strcmp(cmd, "screenshot") == 0) {
 		cmd_handle_screenshot();
+	} else if (strncmp(cmd, "fbraw ", 6) == 0) {
+		cmd_handle_fbraw(cmd + 6);
 	} else if (strncmp(cmd, "button ", 7) == 0) {
 		/* `button KEYS MS`: press the hardware buttons named by KEYS together (digits: 0 power, 1 volume up, 2 volume down),
 		 * hold MS milliseconds (default 150), release; "button 01 300" is the iPad screenshot */
