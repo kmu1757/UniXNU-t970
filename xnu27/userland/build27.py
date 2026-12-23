@@ -49,7 +49,7 @@ def audio_sources(src):
     src.mkdir(parents=True, exist_ok=True)
     route = (OLD / 'PongAudioRoute.h').read_bytes().decode()
     route = between(route, 'static void resolveEmbeddedSetter(void) {', '\nstatic ', '#include "PongAudioResolver27.h"\n')
-    # 27's CMSMVAUtility_MakeConnectedPortRoutable takes the connected flag as a second argument; its own callers pass 1.
+    # 27's CMSMVAUtility_MakeConnectedPortRoutable takes as a second argument the value that 18.7's had built in: 1.
     route = once(route, 'static int (*makeConnectedPortRoutable)(UInt32);', 'static bool (*makeConnectedPortRoutable)(UInt32,int);')
     route = once(route, 'makeConnectedPortRoutable(selectedPortID)', 'makeConnectedPortRoutable(selectedPortID,1)')
     route = once(route, '#include <stdio.h>\n', '#include <stdbool.h>\n#include <stdio.h>\n')

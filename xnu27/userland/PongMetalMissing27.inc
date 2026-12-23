@@ -25,10 +25,20 @@ static void cleanDataCache(uintptr_t start,size_t bytes) {
  __asm__ volatile("dsb ish");
 }
 // The TYPE 5 (external linkage) entries of a metallib's function list: _MTLLibrary's externFunctionNames, which 27's Core Image reads to
-// find its precompiled kernels. A file that is not well formed gives the entries read so far.
+// find its precompiled kernels. A universal file (system metallibs are: AIR beside GPU code) is read at its first AIR64 member, the one the
+// bridge's air_slice takes. A file that is not well formed gives the entries read so far.
 static NSArray<NSString *> *externNames(const void *bytes,size_t length) {
  NSMutableArray<NSString *> *names=[NSMutableArray array];
  const uint8_t *file=(const uint8_t *)bytes;
+ if(file && length>=8 && !memcmp(file,"\xca\xfe\xba\xbe",4)) {
+  const auto word=[&](size_t at){uint32_t v;memcpy(&v,file+at,4);return (size_t)__builtin_bswap32(v);};
+  size_t at=8;const size_t members=word(4);size_t i=0;
+  while(i<members && at+20<=length && word(at)!=0x01000017){i++;at+=20;}
+  if(i==members || at+20>length)return names;
+  const size_t offset=word(at+8),size=word(at+12);
+  if(offset>length || size>length-offset)return names;
+  file+=offset;length=size;
+ }
  if(!file || length<88 || memcmp(file,"MTLB",4))return names;
  uint64_t list;memcpy(&list,file+24,8);
  if(list>length-4)return names;

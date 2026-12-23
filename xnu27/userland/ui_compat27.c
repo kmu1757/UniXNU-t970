@@ -89,7 +89,7 @@ static struct {const char *what,*state;} patches[P_COUNT]={
     [P_POWERUI]={"external power state (PowerUISmartChargeManager)",NULL},
     [P_CONTAINER]={"backboardd directory (BSSystemContainerForCurrentProcessPathProvider)",NULL},
 };
-static const char in_place[]="installed",not_loaded[]="class or image never loaded";
+static const char in_place[]="installed",not_loaded[]="class or image never loaded, or its user, directory or IOKit symbols were not there";
 static void want(enum patch id) {if(!patches[id].state)patches[id].state=not_loaded;}
 static void installed(enum patch id)
 {
@@ -252,22 +252,22 @@ static void initialize_persona_manifest(void)
     struct stat st;
     if(geteuid()!=0 || lstat(path,&st)==0 || errno!=ENOENT)return;
     if(lstat("/private/var/keybags",&st)!=0 || !S_ISDIR(st.st_mode) ||
-       st.st_uid!=0 || (st.st_mode&0077))return;
+       st.st_uid!=0 || (st.st_mode&0077)){refused(P_MANIFEST,"/private/var/keybags is not a root-only directory");return;}
     Class cls=objc_lookUpClass("UMDPersonaManifest");
     SEL make=sel_registerName("manifest"),encode=sel_registerName("dataValue");
     if(!cls)refused(P_MANIFEST,"class not in this program");   /* at once: --init ends before report_skipped */
     if(!hookable(P_MANIFEST,cls,"manifest",true,"@",0,""))return;
     id manifest=((id(*)(id,SEL))objc_msgSend)((id)cls,make);
+    if(!manifest)refused(P_MANIFEST,"no manifest object");
     if(!manifest || !hookable(P_MANIFEST,object_getClass(manifest),"dataValue",false,"@",0,""))return;
     id data=((id(*)(id,SEL))objc_msgSend)(manifest,encode);
-    if(!data || CFGetTypeID((CFTypeRef)data)!=CFDataGetTypeID())return;
-    CFIndex length=CFDataGetLength((CFDataRef)data);
-    if(length<=0 || length>4*1024*1024)return;
+    CFIndex length=data && CFGetTypeID((CFTypeRef)data)==CFDataGetTypeID()?CFDataGetLength((CFDataRef)data):0;
+    if(length<=0 || length>4*1024*1024){refused(P_MANIFEST,"no usable registry data");return;}
     /* Publish only a complete registry. A crash during the old direct
      * O_EXCL write left a truncated persona.kb that all later boots kept. */
     char temporary[]="/private/var/keybags/.persona.kb.pong.XXXXXX";
     int fd=mkstemp(temporary);
-    if(fd<0)return;
+    if(fd<0){refused(P_MANIFEST,"registry file not created");return;}
     (void)fcntl(fd,F_SETFD,FD_CLOEXEC);
     const UInt8 *bytes=CFDataGetBytePtr((CFDataRef)data);
     size_t written=0;
