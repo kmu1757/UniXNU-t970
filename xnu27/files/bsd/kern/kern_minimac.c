@@ -509,6 +509,7 @@ extern bool pong_user_is_27(void);      /* kern_exec.c */
 enum {
 	VALUE_DEVELOPER_MODE,
 	VALUE_DEVELOPER_MODE_RESOLVED,
+	VALUE_RESTRICTED_EXECUTION_MODE,
 	VALUE_SANDBOX_SENTINEL,
 	VALUE_CLOCK_USECS,
 	VALUE_CLOCK_RATE,
@@ -534,6 +535,9 @@ minimac_value_27(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2
 		value = developer_mode_state();
 		return SYSCTL_OUT(req, &value, sizeof(value));
 	case VALUE_DEVELOPER_MODE_RESOLVED:
+		return SYSCTL_OUT(req, &value, sizeof(value));
+	case VALUE_RESTRICTED_EXECUTION_MODE:
+		value = 0;                      /* there is no such mode here; without an answer logd may redact its log */
 		return SYSCTL_OUT(req, &value, sizeof(value));
 	case VALUE_SANDBOX_SENTINEL: {
 		/* the middle of the temporary names of libsystem_sandbox; one per boot */
@@ -576,6 +580,8 @@ SYSCTL_PROC(_security_mac_amfi, OID_AUTO, developer_mode_status, CTLTYPE_INT | C
     NULL, VALUE_DEVELOPER_MODE, minimac_value_27, "I", "");
 SYSCTL_PROC(_security_mac_amfi, OID_AUTO, developer_mode_resolved, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, VALUE_DEVELOPER_MODE_RESOLVED, minimac_value_27, "I", "");
+SYSCTL_PROC(_security_mac_amfi, OID_AUTO, restricted_execution_mode_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, VALUE_RESTRICTED_EXECUTION_MODE, minimac_value_27, "I", "");
 SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, sentinel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, VALUE_SANDBOX_SENTINEL, minimac_value_27, "A", "");
 SYSCTL_PROC(_kern, OID_AUTO, monotonicclock_usecs, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,

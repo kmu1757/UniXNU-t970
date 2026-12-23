@@ -51,8 +51,9 @@ def scan(words):
 
 
 SYSCTLS = ['_security_mac_lockdown_mode_state_public', '_security_mac_amfi_developer_mode_status',
-           '_security_mac_amfi_developer_mode_resolved', '_security_mac_sandbox_sentinel', '_kern_monotonicclock_usecs',
-           '_kern_monotonicclock_rate_usecs', '_kern_monotoniclock_offset_usecs']
+           '_security_mac_amfi_developer_mode_resolved', '_security_mac_amfi_restricted_execution_mode_status',
+           '_security_mac_sandbox_sentinel', '_kern_monotonicclock_usecs', '_kern_monotonicclock_rate_usecs',
+           '_kern_monotoniclock_offset_usecs']
 FB_CLIENT = '__ZN29IOMobileFramebufferUserClient14externalMethodEjP25IOExternalMethodArgumentsP24IOExternalMethodDispatch' \
             'P8OSObjectPv'
 SURFACE_TRAPS = '__ZN23IOSurfaceRootUserClient24getTargetAndTrapForIndexEPP9IOServicej'

@@ -340,6 +340,8 @@ int main(void)
 		req = ask(value, 8, 0, &error); memcpy(&one, req.out, 4);
 		CHECK(error == 0 && req.len == 4 && one == 1, "developer mode");
 	}
+	req = ask(VALUE_RESTRICTED_EXECUTION_MODE, 4, 0, &error); memcpy(&one, req.out, 4);
+	CHECK(error == 0 && req.len == 4 && one == 0, "restricted execution mode %d", one);
 	req = ask(VALUE_SANDBOX_SENTINEL, 0, 0, &error);
 	CHECK(error == 0 && req.len == 13 && strlen((char *)req.out) == 12 && !strncmp((char *)req.out, ".sb-", 4), "sentinel %s", req.out);
 	struct sysctl_req again = ask(VALUE_SANDBOX_SENTINEL, 64, 0, &error);
