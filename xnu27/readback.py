@@ -59,6 +59,9 @@ SURFACE_TRAPS = '__ZN23IOSurfaceRootUserClient24getTargetAndTrapForIndexEPP9IOSe
 FP_OPS = {0x4E20D400, 0x4E60D400, 0x4E20CC00, 0x4E60CC00}  # fadd 4s and 2d, fmla 4s and 2d
 ROR13 = 0xCAC03400  # eor x?, x?, x?, ror #13: what PACGA stands for
 IS_27 = '_pong_user_is_27'
+SURFACE_METHOD = '__ZN23IOSurfaceRootUserClient18pongExternalMethodEjP25IOExternalMethodArguments' \
+                 'P24IOExternalMethodDispatchP8OSObjectPv'
+WIFI_EVENT = '__ZN12_GLOBAL__N_115on_connect_doneEi'
 USER27 = [  # (what, test); a KeyError is a function or table that is not there
     ('arm64e programs are graded', lambda k: '_pong_accepts_arm64e' in k.calls('_ml_grade_binary')),
     ('launchd drops the region of our init', lambda k: '_vm_shared_region_pivot' in k.calls('_exec_mach_imgact')),
@@ -78,6 +81,9 @@ USER27 = [  # (what, test); a KeyError is a function or table that is not there
     ('10 surface traps, 13 in 27', lambda k: {10, 13} <= k.constants(SURFACE_TRAPS) and IS_27 in k.calls(SURFACE_TRAPS)),
     ('timebase-hz, and 1/1 without it', lambda k: b'timebase-hz' in k.strings('_pe_identify_machine') and
      k.table('_ml_timebase_scale_num', 1) == k.table('_ml_timebase_scale_den', 1) == (1,)),
+    ('storage class and app data requests refused', lambda k: {87, 89, 2, 45} <= k.constants('_minisandbox_policy_syscall')),
+    ('empty transaction lists, 27 only', lambda k: 58 in k.constants(SURFACE_METHOD) and IS_27 in k.calls(SURFACE_METHOD)),
+    ('association done with 0x21c zeros, 27 only', lambda k: 0x21C in k.constants(WIFI_EVENT) and IS_27 in k.calls(WIFI_EVENT)),
     ('idle tick in absolute time', lambda k: '_nanoseconds_to_absolutetime' in k.calls('__ZL16armcpuIdleNotifyPviPy')),
 ]
 
