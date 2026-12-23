@@ -191,6 +191,7 @@ int main() {
     { 0x41, 0x2c, 0 }, { 0x41, 0x2b, kIOReturnUnsupported }, { 0x41, 0x30, kIOReturnUnsupported }, { 0x41, 0, kIOReturnUnsupported },
     { 0x3f, 0x2c, kIOReturnUnsupported }, { 0x42, 0x2c, kIOReturnUnsupported }, { 0x48, 0xc5c, kIOReturnUnsupported },
     { 0x4a, 0x808, kIOReturnUnsupported }, { 0x4a, 0xc5c, kIOReturnUnsupported }, { 0x4c, 0x808, kIOReturnUnsupported },
+    { 0x4b, 0x20, kIOReturnUnsupported }, { 0x12, 0x20, kIOReturnUnsupported },   /* 24C101: asked by CoreBrightness (0x12: and libEDR) */
     { 0x4d, 0x2c, kIOReturnUnsupported }, { 0x100000041ull, 0x2c, kIOReturnUnsupported },
   };
   for (auto &b : blocks) {

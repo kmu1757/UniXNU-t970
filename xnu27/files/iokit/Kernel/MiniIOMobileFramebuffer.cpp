@@ -1432,7 +1432,7 @@ setNumber(OSDictionary * dict, const char * key, uint64_t value)
 /*
  * The modes of the display, the way CoreAnimation reads them (the properties TimingElements
  * and ColorElements; without a mode it draws nothing). One timing, the panel's size at
- * 60 Hz (boot-arg fb_hz=N: at N), with one colour mode, 8-bit RGB. The identifiers are what "the current mode"
+ * refreshHz() (120 Hz; boot-arg fb_hz=60 or 90), with one colour mode, 8-bit RGB. The identifiers are what "the current mode"
  * (block 0x40; 0x41 for 24C101) answers with.
  */
 #define kFBTimingID     1
